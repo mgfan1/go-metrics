@@ -63,8 +63,8 @@ func newCollector() (*httptest.Server, func() []captured) {
 func newAgent(serverURL, key string) *Agent {
 	return New(config.Agent{
 		Addr:           strings.TrimPrefix(serverURL, "http://"),
-		ReportInterval: 1,
-		PollInterval:   1,
+		ReportInterval: time.Second,
+		PollInterval:   time.Second,
 		Key:            key,
 		RateLimit:      1,
 	}, nil, zap.NewNop())
@@ -473,8 +473,8 @@ func TestWorkersRespectRateLimit(t *testing.T) {
 
 	a := New(config.Agent{
 		Addr:           strings.TrimPrefix(srv.URL, "http://"),
-		ReportInterval: 1,
-		PollInterval:   1,
+		ReportInterval: time.Second,
+		PollInterval:   time.Second,
 		RateLimit:      limit,
 	}, nil, zap.NewNop())
 
@@ -498,7 +498,7 @@ func TestWorkersRespectRateLimit(t *testing.T) {
 }
 
 func TestNewLimitsConnectionsPerHost(t *testing.T) {
-	a := New(config.Agent{Addr: "localhost:8080", ReportInterval: 10, PollInterval: 2, RateLimit: 5}, nil, zap.NewNop())
+	a := New(config.Agent{Addr: "localhost:8080", ReportInterval: 10 * time.Second, PollInterval: 2 * time.Second, RateLimit: 5}, nil, zap.NewNop())
 
 	transport, ok := a.client.Transport.(*http.Transport)
 	require.True(t, ok)
@@ -506,7 +506,7 @@ func TestNewLimitsConnectionsPerHost(t *testing.T) {
 }
 
 func TestNewFallsBackToSingleWorker(t *testing.T) {
-	a := New(config.Agent{Addr: "localhost:8080", ReportInterval: 10, PollInterval: 2}, nil, zap.NewNop())
+	a := New(config.Agent{Addr: "localhost:8080", ReportInterval: 10 * time.Second, PollInterval: 2 * time.Second}, nil, zap.NewNop())
 	assert.Equal(t, 1, a.rateLimit)
 }
 

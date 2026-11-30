@@ -114,7 +114,7 @@ func run(logger *zap.Logger) error {
 		if cfg.StoreInterval <= 0 {
 			repo = files.SyncRepository()
 		} else {
-			go files.RunPeriodic(ctx, time.Duration(cfg.StoreInterval)*time.Second)
+			go files.RunPeriodic(ctx, cfg.StoreInterval)
 		}
 	}
 
