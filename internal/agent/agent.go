@@ -30,7 +30,10 @@ import (
 	"github.com/mgfan1/go-metrics/internal/retry"
 )
 
-const minPartSize = 10
+const (
+	minPartSize     = 10
+	shutdownTimeout = 5 * time.Second
+)
 
 type reportJob struct {
 	batch []models.Metrics
@@ -39,18 +42,19 @@ type reportJob struct {
 
 // Agent опрашивает метрики и отправляет их на сервер батчами через пул воркеров.
 type Agent struct {
-	baseURL        string
-	pollInterval   time.Duration
-	reportInterval time.Duration
-	signKey        string
-	pubKey         *rsa.PublicKey
-	rateLimit      int
-	client         *http.Client
-	mu             sync.RWMutex
-	gauges         map[string]float64
-	pollCount      atomic.Int64
-	log            *zap.Logger
-	retrier        *retry.Retrier
+	baseURL         string
+	pollInterval    time.Duration
+	reportInterval  time.Duration
+	shutdownTimeout time.Duration
+	signKey         string
+	pubKey          *rsa.PublicKey
+	rateLimit       int
+	client          *http.Client
+	mu              sync.RWMutex
+	gauges          map[string]float64
+	pollCount       atomic.Int64
+	log             *zap.Logger
+	retrier         *retry.Retrier
 }
 
 // New создаёт агента по конфигурации cfg, с ключом pub тела запросов шифруются, nil отправляет их открытыми.
@@ -63,28 +67,32 @@ func New(cfg config.Agent, pub *rsa.PublicKey, log *zap.Logger) *Agent {
 	transport.MaxConnsPerHost = rateLimit
 
 	return &Agent{
-		baseURL:        "http://" + cfg.Addr,
-		pollInterval:   cfg.PollInterval,
-		reportInterval: cfg.ReportInterval,
-		signKey:        cfg.Key,
-		pubKey:         pub,
-		rateLimit:      rateLimit,
-		client:         &http.Client{Timeout: 5 * time.Second, Transport: transport},
-		gauges:         make(map[string]float64),
-		log:            log,
-		retrier:        retry.New(log),
+		baseURL:         "http://" + cfg.Addr,
+		pollInterval:    cfg.PollInterval,
+		reportInterval:  cfg.ReportInterval,
+		shutdownTimeout: shutdownTimeout,
+		signKey:         cfg.Key,
+		pubKey:          pub,
+		rateLimit:       rateLimit,
+		client:          &http.Client{Timeout: 5 * time.Second, Transport: transport},
+		gauges:          make(map[string]float64),
+		log:             log,
+		retrier:         retry.New(log),
 	}
 }
 
-// Run собирает и отправляет метрики, пока не отменён ctx.
+// Run собирает и отправляет метрики, пока не отменён ctx, затем за 5 сек досылает очередь, дожидается ответов на неё и отправляет последний снимок.
 func (a *Agent) Run(ctx context.Context) {
+	sendCtx, cancelSend := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancelSend()
+
 	a.poll()
 	a.pollSystem()
 
 	jobs := make(chan reportJob, 2*a.rateLimit)
 
 	var pool sync.WaitGroup
-	pool.Go(func() { a.runWorkers(ctx, jobs) })
+	pool.Go(func() { a.runWorkers(sendCtx, jobs) })
 
 	var collectors sync.WaitGroup
 	collectors.Go(func() { a.pollLoop(ctx, a.poll) })
@@ -92,8 +100,23 @@ func (a *Agent) Run(ctx context.Context) {
 	collectors.Go(func() { a.reportLoop(ctx, jobs) })
 	collectors.Wait()
 
+	a.log.Info("агент останавливается, отправляю оставшиеся метрики", zap.String("cause", context.Cause(ctx).Error()))
+
+	timer := time.AfterFunc(a.shutdownTimeout, cancelSend)
+	defer timer.Stop()
+
+	// Последний снимок уходит только после ответов на прежние батчи, иначе старый батч, который сервер обработал позже,
+	// перезаписал бы свежие gauge. PollCount отклонённых батчей к этому моменту уже вернулся в счётчик и попадёт в снимок.
 	close(jobs)
 	pool.Wait()
+
+	// split делит снимок не больше чем на rateLimit частей с разными метриками, их можно слать параллельно
+	final := make(chan reportJob, a.rateLimit)
+	for _, j := range split(a.snapshot(), a.rateLimit) {
+		final <- j
+	}
+	close(final)
+	a.runWorkers(sendCtx, final)
 
 	a.client.CloseIdleConnections()
 }
@@ -256,12 +279,6 @@ func (a *Agent) deliver(ctx context.Context, j reportJob, log *zap.Logger) {
 	}
 
 	a.pollCount.Add(j.delta)
-
-	if ctx.Err() != nil {
-		log.Debug("не отправил метрики при остановке", zap.Int("count", len(j.batch)), zap.Error(err))
-		return
-	}
-
 	log.Warn("не отправил метрики", zap.Int("count", len(j.batch)), zap.Error(err))
 }
 

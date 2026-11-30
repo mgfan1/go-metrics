@@ -57,12 +57,15 @@ func run(logger *zap.Logger) error {
 		logger.Info("метрики шифруются публичным ключом", zap.String("file", cfg.CryptoKey))
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT)
 	defer stop()
+	// после первого сигнала перехват снимаем, чтобы второй завершил процесс сразу
+	context.AfterFunc(ctx, stop)
 
 	logger.Info("агент запущен")
 
 	agent.New(cfg, pub, logger.With(zap.String("component", "agent"))).Run(ctx)
 
+	logger.Info("агент остановлен")
 	return nil
 }

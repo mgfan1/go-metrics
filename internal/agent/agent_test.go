@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -645,6 +646,7 @@ func TestRunStopsOnCancel(t *testing.T) {
 	a := newAgent("127.0.0.1:1", "")
 	a.pollInterval = 10 * time.Millisecond
 	a.reportInterval = 10 * time.Millisecond
+	a.shutdownTimeout = 50 * time.Millisecond
 
 	before := runtime.NumGoroutine()
 
@@ -666,4 +668,220 @@ func TestRunStopsOnCancel(t *testing.T) {
 
 	time.Sleep(100 * time.Millisecond)
 	assert.LessOrEqual(t, runtime.NumGoroutine(), before, "остались висящие горутины")
+}
+
+func TestRunDeliversInFlightBatchOnStop(t *testing.T) {
+	cases := []struct {
+		name   string
+		reject bool
+	}{
+		{"сервер принял батч", false},
+		{"сервер отклонил батч", true},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			store := storage.NewMemStorage()
+			router := handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil)
+
+			var requests atomic.Int32
+			release := make(chan struct{})
+			var once sync.Once
+			releaseAll := func() { once.Do(func() { close(release) }) }
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				first := requests.Add(1) == 1
+				<-release
+				if first && c.reject {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				router.ServeHTTP(w, r)
+			}))
+			defer srv.Close()
+			defer releaseAll()
+
+			a := newAgent(srv.URL, "")
+			a.pollInterval = 10 * time.Millisecond
+			a.reportInterval = 20 * time.Millisecond
+
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				a.Run(ctx)
+			}()
+
+			require.Eventually(t, func() bool { return requests.Load() > 0 }, time.Second, time.Millisecond, "агент ничего не отправил")
+			cancel()
+
+			select {
+			case <-done:
+				t.Fatal("агент остановился, не дождавшись ответа сервера")
+			case <-time.After(100 * time.Millisecond):
+			}
+
+			releaseAll()
+
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("агент не остановился после ответа сервера")
+			}
+
+			assert.Zero(t, a.pollCount.Load(), "часть опросов не дошла до сервера")
+
+			total, err := store.Counter(t.Context(), "PollCount")
+			require.NoError(t, err)
+			assert.Positive(t, total)
+		})
+	}
+}
+
+func TestRunSendsLastSnapshotOnStop(t *testing.T) {
+	store := storage.NewMemStorage()
+	srv := httptest.NewServer(handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil))
+	defer srv.Close()
+
+	a := newAgent(srv.URL, "")
+	a.pollInterval = 5 * time.Millisecond
+	a.reportInterval = time.Hour
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		a.Run(ctx)
+	}()
+
+	require.Eventually(t, func() bool { return a.pollCount.Load() >= 3 }, time.Second, time.Millisecond, "агент не собирает метрики")
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("агент не остановился по отмене контекста")
+	}
+
+	total, err := store.Counter(t.Context(), "PollCount")
+	require.NoError(t, err, "последний снимок не дошёл до сервера")
+	assert.GreaterOrEqual(t, total, int64(3))
+	assert.Zero(t, a.pollCount.Load())
+
+	_, err = store.Gauge(t.Context(), "Alloc")
+	assert.NoError(t, err)
+}
+
+// gaugeIn достаёт значение gauge из сжатого батча. Её вызывает хендлер тестового сервера, поэтому она не валит тест, а сообщает, что метрики нет.
+func gaugeIn(raw []byte, name string) (float64, bool) {
+	zr, err := gzip.NewReader(bytes.NewReader(raw))
+	if err != nil {
+		return 0, false
+	}
+
+	var batch []models.Metrics
+	if err := json.NewDecoder(zr).Decode(&batch); err != nil {
+		return 0, false
+	}
+
+	for _, m := range batch {
+		if m.ID == name && m.Value != nil {
+			return *m.Value, true
+		}
+	}
+	return 0, false
+}
+
+// Сервер держит первый батч со старым значением Marker, пока не запишет свежее, и только потом записывает старое, то есть отвечает в обратном порядке.
+// Если последний снимок уходит, не дождавшись ответа на старый батч, на сервере остаётся старое значение.
+func TestRunLastSnapshotWinsOverSlowBatch(t *testing.T) {
+	store := storage.NewMemStorage()
+	router := handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil)
+
+	var holding atomic.Bool
+	slowArrived := make(chan struct{})
+	freshStored := make(chan struct{})
+	var freshOnce sync.Once
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(raw))
+		marker, ok := gaugeIn(raw, "Marker")
+
+		if ok && marker == 1 && holding.CompareAndSwap(false, true) {
+			close(slowArrived)
+			select {
+			case <-freshStored:
+			case <-time.After(300 * time.Millisecond):
+			}
+		}
+
+		router.ServeHTTP(w, r)
+
+		if ok && marker == 2 {
+			freshOnce.Do(func() { close(freshStored) })
+		}
+	}))
+	defer srv.Close()
+
+	// два воркера, чтобы последний снимок мог уйти параллельно со старым батчем
+	a := New(config.Agent{
+		Addr:           strings.TrimPrefix(srv.URL, "http://"),
+		ReportInterval: time.Second,
+		PollInterval:   time.Second,
+		RateLimit:      2,
+	}, nil, zap.NewNop())
+	a.pollInterval = 10 * time.Millisecond
+	a.reportInterval = 20 * time.Millisecond
+	a.gauges["Marker"] = 1
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		a.Run(ctx)
+	}()
+
+	select {
+	case <-slowArrived:
+	case <-time.After(2 * time.Second):
+		t.Fatal("батч со старым значением не дошёл до сервера")
+	}
+
+	a.mu.Lock()
+	a.gauges["Marker"] = 2
+	a.mu.Unlock()
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("агент не остановился по отмене контекста")
+	}
+
+	got, err := store.Gauge(t.Context(), "Marker")
+	require.NoError(t, err)
+	assert.Equal(t, 2.0, got, "старый батч перезаписал последний снимок")
+}
+
+func TestRunGivesUpAfterShutdownTimeout(t *testing.T) {
+	hang := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		<-hang
+	}))
+	defer srv.Close()
+	defer close(hang)
+
+	a := newAgent(srv.URL, "")
+	a.reportInterval = time.Hour
+	a.shutdownTimeout = 100 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	start := time.Now()
+	a.Run(ctx)
+
+	assert.Less(t, time.Since(start), 2*time.Second, "зависший сервер держит агента дольше срока остановки")
+	assert.Positive(t, a.pollCount.Load(), "неотправленные опросы должны вернуться в счётчик")
 }

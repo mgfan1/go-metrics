@@ -63,8 +63,10 @@ func run(logger *zap.Logger) error {
 		logger.Info("зашифрованные запросы расшифровываются приватным ключом", zap.String("file", cfg.CryptoKey))
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT)
 	defer stop()
+	// после первого сигнала перехват снимаем, чтобы второй завершил процесс сразу
+	context.AfterFunc(ctx, stop)
 
 	storeLog := logger.With(zap.String("component", "storage"))
 
