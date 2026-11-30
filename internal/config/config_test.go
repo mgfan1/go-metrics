@@ -12,7 +12,7 @@ import (
 func withArgs(t *testing.T, args ...string) {
 	t.Helper()
 
-	for _, name := range []string{"ADDRESS", "REPORT_INTERVAL", "POLL_INTERVAL", "KEY", "RATE_LIMIT", "STORE_INTERVAL", "FILE_STORAGE_PATH", "RESTORE", "DATABASE_DSN", "AUDIT_FILE", "AUDIT_URL"} {
+	for _, name := range []string{"ADDRESS", "REPORT_INTERVAL", "POLL_INTERVAL", "KEY", "RATE_LIMIT", "STORE_INTERVAL", "FILE_STORAGE_PATH", "RESTORE", "DATABASE_DSN", "AUDIT_FILE", "AUDIT_URL", "CRYPTO_KEY"} {
 		t.Setenv(name, "")
 		require.NoError(t, os.Unsetenv(name))
 	}
@@ -72,6 +72,23 @@ func TestServerAuditEnvBeatsFlags(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "/var/log/audit.log", cfg.AuditFile)
 	assert.Equal(t, "http://audit.local/events", cfg.AuditURL)
+}
+
+func TestServerCryptoKeyFromFlag(t *testing.T) {
+	withArgs(t, "-crypto-key", "/keys/private.pem")
+
+	cfg, err := ParseServer()
+	require.NoError(t, err)
+	assert.Equal(t, "/keys/private.pem", cfg.CryptoKey)
+}
+
+func TestServerCryptoKeyEnvBeatsFlag(t *testing.T) {
+	withArgs(t, "-crypto-key", "/flag/private.pem")
+	t.Setenv("CRYPTO_KEY", "/env/private.pem")
+
+	cfg, err := ParseServer()
+	require.NoError(t, err)
+	assert.Equal(t, "/env/private.pem", cfg.CryptoKey)
 }
 
 func TestServerBadStoreInterval(t *testing.T) {
@@ -143,6 +160,23 @@ func TestAgentBadRateLimit(t *testing.T) {
 	_, err := ParseAgent()
 	require.Error(t, err)
 	assert.ErrorContains(t, err, "RATE_LIMIT")
+}
+
+func TestAgentCryptoKeyFromFlag(t *testing.T) {
+	withArgs(t, "-crypto-key", "/keys/public.pem")
+
+	cfg, err := ParseAgent()
+	require.NoError(t, err)
+	assert.Equal(t, "/keys/public.pem", cfg.CryptoKey)
+}
+
+func TestAgentCryptoKeyEnvBeatsFlag(t *testing.T) {
+	withArgs(t, "-crypto-key", "/flag/public.pem")
+	t.Setenv("CRYPTO_KEY", "/env/public.pem")
+
+	cfg, err := ParseAgent()
+	require.NoError(t, err)
+	assert.Equal(t, "/env/public.pem", cfg.CryptoKey)
 }
 
 func TestAgentRejectsNonPositiveIntervals(t *testing.T) {

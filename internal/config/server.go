@@ -14,6 +14,7 @@ type Server struct {
 	Key           string // ключ подписи запросов и ответов
 	AuditFile     string // файл для событий аудита
 	AuditURL      string // адрес приёмника событий аудита
+	CryptoKey     string // файл с приватным ключом RSA для расшифровки запросов
 }
 
 // ParseServer читает настройки сервера.
@@ -28,6 +29,7 @@ func ParseServer() (Server, error) {
 	flag.StringVar(&cfg.Key, "k", "", "ключ подписи передаваемых данных")
 	flag.StringVar(&cfg.AuditFile, "audit-file", "", "файл для событий аудита, без него аудит в файл выключен")
 	flag.StringVar(&cfg.AuditURL, "audit-url", "", "адрес приёмника событий аудита, без него отправка выключена")
+	flag.StringVar(&cfg.CryptoKey, "crypto-key", "", "файл с приватным ключом RSA, без него запросы не расшифровываются")
 	flag.Parse()
 
 	envString("ADDRESS", &cfg.Addr)
@@ -36,6 +38,7 @@ func ParseServer() (Server, error) {
 	envString("KEY", &cfg.Key)
 	envString("AUDIT_FILE", &cfg.AuditFile)
 	envString("AUDIT_URL", &cfg.AuditURL)
+	envString("CRYPTO_KEY", &cfg.CryptoKey)
 
 	for _, err := range []error{
 		envInt("STORE_INTERVAL", &cfg.StoreInterval),

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
 	"encoding/json"
 	"errors"
 	"io"
@@ -24,6 +26,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/mgfan1/go-metrics/internal/config"
+	"github.com/mgfan1/go-metrics/internal/crypt"
 	"github.com/mgfan1/go-metrics/internal/handler"
 	"github.com/mgfan1/go-metrics/internal/hash"
 	models "github.com/mgfan1/go-metrics/internal/model"
@@ -64,7 +67,7 @@ func newAgent(serverURL, key string) *Agent {
 		PollInterval:   1,
 		Key:            key,
 		RateLimit:      1,
-	}, zap.NewNop())
+	}, nil, zap.NewNop())
 }
 
 func report(t *testing.T, a *Agent) {
@@ -259,7 +262,7 @@ func TestReportWithoutKeyDoesNotSign(t *testing.T) {
 
 func TestAgentSendsSignedToRealServer(t *testing.T) {
 	store := storage.NewMemStorage()
-	srv := httptest.NewServer(handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "секрет"))
+	srv := httptest.NewServer(handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "секрет", nil))
 	defer srv.Close()
 
 	delta := int64(3)
@@ -269,6 +272,58 @@ func TestAgentSendsSignedToRealServer(t *testing.T) {
 	total, err := store.Counter(t.Context(), "PollCount")
 	require.NoError(t, err, "сервер отверг подписанный запрос")
 	assert.Equal(t, int64(3), total)
+}
+
+var generateKey = sync.OnceValues(func() (*rsa.PrivateKey, error) {
+	return rsa.GenerateKey(rand.Reader, 2048)
+})
+
+func privateKey(t *testing.T) *rsa.PrivateKey {
+	t.Helper()
+
+	key, err := generateKey()
+	require.NoError(t, err)
+	return key
+}
+
+func TestReportEncryptsBody(t *testing.T) {
+	srv, dump := newCollector()
+	defer srv.Close()
+
+	priv := privateKey(t)
+	a := newAgent(srv.URL, "")
+	a.pubKey = &priv.PublicKey
+	a.poll()
+	report(t, a)
+
+	got := dump()
+	require.Len(t, got, 1)
+
+	sealedKey := got[0].headers.Get(crypt.Header)
+	require.NotEmpty(t, sealedKey, "агент не передал зашифрованный ключ")
+
+	_, err := gzip.NewReader(bytes.NewReader(got[0].raw))
+	assert.Error(t, err, "тело ушло открытым")
+
+	plain, err := crypt.Decrypt(priv, sealedKey, got[0].raw)
+	require.NoError(t, err)
+	assert.NotEmpty(t, unpack(t, plain))
+}
+
+func TestAgentSendsEncryptedToRealServer(t *testing.T) {
+	priv := privateKey(t)
+	store := storage.NewMemStorage()
+	srv := httptest.NewServer(handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "секрет", priv))
+	defer srv.Close()
+
+	delta := int64(5)
+	a := newAgent(srv.URL, "секрет")
+	a.pubKey = &priv.PublicKey
+	require.NoError(t, a.send(t.Context(), []models.Metrics{{ID: "PollCount", MType: models.Counter, Delta: &delta}}))
+
+	total, err := store.Counter(t.Context(), "PollCount")
+	require.NoError(t, err, "сервер не принял зашифрованный и подписанный запрос")
+	assert.Equal(t, int64(5), total)
 }
 
 func TestSendMetricPayload(t *testing.T) {
@@ -374,7 +429,7 @@ func TestSendReturnsErrorOnBadStatus(t *testing.T) {
 
 func TestAgentSendsToRealServer(t *testing.T) {
 	store := storage.NewMemStorage()
-	srv := httptest.NewServer(handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), ""))
+	srv := httptest.NewServer(handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil))
 	defer srv.Close()
 
 	a := newAgent(srv.URL, "")
@@ -421,7 +476,7 @@ func TestWorkersRespectRateLimit(t *testing.T) {
 		ReportInterval: 1,
 		PollInterval:   1,
 		RateLimit:      limit,
-	}, zap.NewNop())
+	}, nil, zap.NewNop())
 
 	transport, ok := a.client.Transport.(*http.Transport)
 	require.True(t, ok, "без транспорта не снять его лимит и параллелизм режет он, а не пул воркеров")
@@ -443,7 +498,7 @@ func TestWorkersRespectRateLimit(t *testing.T) {
 }
 
 func TestNewLimitsConnectionsPerHost(t *testing.T) {
-	a := New(config.Agent{Addr: "localhost:8080", ReportInterval: 10, PollInterval: 2, RateLimit: 5}, zap.NewNop())
+	a := New(config.Agent{Addr: "localhost:8080", ReportInterval: 10, PollInterval: 2, RateLimit: 5}, nil, zap.NewNop())
 
 	transport, ok := a.client.Transport.(*http.Transport)
 	require.True(t, ok)
@@ -451,7 +506,7 @@ func TestNewLimitsConnectionsPerHost(t *testing.T) {
 }
 
 func TestNewFallsBackToSingleWorker(t *testing.T) {
-	a := New(config.Agent{Addr: "localhost:8080", ReportInterval: 10, PollInterval: 2}, zap.NewNop())
+	a := New(config.Agent{Addr: "localhost:8080", ReportInterval: 10, PollInterval: 2}, nil, zap.NewNop())
 	assert.Equal(t, 1, a.rateLimit)
 }
 
