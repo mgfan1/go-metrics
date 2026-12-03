@@ -1,10 +1,11 @@
-// Сервер сбора метрик принимает данные агентов по HTTP и хранит их в памяти, в JSON-файле или в PostgreSQL.
+// Сервер сбора метрик принимает данные агентов по HTTP и gRPC и хранит их в памяти, в JSON-файле или в PostgreSQL.
 package main
 
 import (
 	"context"
 	"crypto/rsa"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -13,11 +14,13 @@ import (
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"go.uber.org/zap"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/mgfan1/go-metrics/internal/audit"
 	"github.com/mgfan1/go-metrics/internal/buildinfo"
 	"github.com/mgfan1/go-metrics/internal/config"
 	"github.com/mgfan1/go-metrics/internal/crypt"
+	"github.com/mgfan1/go-metrics/internal/grpcserver"
 	"github.com/mgfan1/go-metrics/internal/handler"
 	"github.com/mgfan1/go-metrics/internal/server"
 	"github.com/mgfan1/go-metrics/internal/storage"
@@ -144,18 +147,28 @@ func run(logger *zap.Logger) error {
 	router := metrics.Router(logger.With(zap.String("component", "middleware")), cfg.Key, priv, cfg.TrustedSubnet)
 	srv := server.New(cfg.Addr, router, logger.With(zap.String("component", "server")))
 
-	if err := srv.Run(ctx); err != nil {
-		return err
+	// если один сервер не поднялся, errgroup отменяет контекст и останавливает второй
+	servers, serversCtx := errgroup.WithContext(ctx)
+	servers.Go(func() error { return srv.Run(serversCtx) })
+
+	if cfg.GRPCAddr != "" {
+		grpcLog := logger.With(zap.String("component", "grpc"))
+		service := grpcserver.NewMetricsService(repo, auditor, grpcLog)
+		grpcSrv := grpcserver.New(cfg.GRPCAddr, service, cfg.TrustedSubnet, grpcLog)
+		servers.Go(func() error { return grpcSrv.Run(serversCtx) })
 	}
 
+	err = servers.Wait()
+
+	// файл сохраняется и после ошибки одного из серверов: второй мог успеть принять метрики
 	if files != nil {
-		if err := files.Close(); err != nil {
-			return err
+		if closeErr := files.Close(); closeErr != nil {
+			return errors.Join(err, closeErr)
 		}
 		logger.Info("метрики сохранены")
 	}
 
-	return nil
+	return err
 }
 
 func newAudit(cfg config.Server, log *zap.Logger) (*audit.Publisher, error) {

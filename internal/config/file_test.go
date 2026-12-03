@@ -43,7 +43,8 @@ func TestServerConfigFile(t *testing.T) {
 		"key": "ключ из файла",
 		"audit_file": "/file/audit.log",
 		"audit_url": "http://file/audit",
-		"trusted_subnet": "10.0.0.0/8"
+		"trusted_subnet": "10.0.0.0/8",
+		"grpc_address": "file:3200"
 	}`)
 	withArgs(t, "-c", path)
 
@@ -60,6 +61,7 @@ func TestServerConfigFile(t *testing.T) {
 		AuditURL:      "http://file/audit",
 		CryptoKey:     "/file/private.pem",
 		TrustedSubnet: netip.MustParsePrefix("10.0.0.0/8"),
+		GRPCAddr:      "file:3200",
 	}, cfg)
 }
 
@@ -145,12 +147,13 @@ func TestServerRejectsNegativeStoreIntervalFromFile(t *testing.T) {
 }
 
 func TestServerFlagsBeatConfigFile(t *testing.T) {
-	path := writeConfig(t, `{"trusted_subnet": "10.0.0.0/8"}`)
-	withArgs(t, "-c", path, "-t", "192.168.0.0/16")
+	path := writeConfig(t, `{"trusted_subnet": "10.0.0.0/8", "grpc_address": "file:3200"}`)
+	withArgs(t, "-c", path, "-t", "192.168.0.0/16", "-grpc-address", "flag:3200")
 
 	cfg, err := ParseServer()
 	require.NoError(t, err)
 	assert.Equal(t, netip.MustParsePrefix("192.168.0.0/16"), cfg.TrustedSubnet)
+	assert.Equal(t, "flag:3200", cfg.GRPCAddr)
 }
 
 func TestConfigPathFromEnvBeatsFlag(t *testing.T) {
@@ -195,7 +198,9 @@ func TestAgentConfigFile(t *testing.T) {
 		"poll_interval": "250ms",
 		"crypto_key": "/file/public.pem",
 		"key": "ключ из файла",
-		"rate_limit": 4
+		"rate_limit": 4,
+		"protocol": "grpc",
+		"grpc_address": "file:3200"
 	}`)
 	withArgs(t, "-config", path)
 
@@ -208,6 +213,8 @@ func TestAgentConfigFile(t *testing.T) {
 		Key:            "ключ из файла",
 		RateLimit:      4,
 		CryptoKey:      "/file/public.pem",
+		Protocol:       ProtocolGRPC,
+		GRPCAddr:       "file:3200",
 	}, cfg)
 }
 
@@ -224,6 +231,16 @@ func TestAgentFlagsAndEnvBeatConfigFile(t *testing.T) {
 	assert.Equal(t, "из файла", cfg.Key)
 }
 
+func TestAgentProtocolFlagsBeatConfigFile(t *testing.T) {
+	path := writeConfig(t, `{"protocol": "grpc", "grpc_address": "file:3200"}`)
+	withArgs(t, "-c", path, "-protocol", "http", "-grpc-address", "flag:3200")
+
+	cfg, err := ParseAgent()
+	require.NoError(t, err)
+	assert.Equal(t, ProtocolHTTP, cfg.Protocol)
+	assert.Equal(t, "flag:3200", cfg.GRPCAddr)
+}
+
 func TestAgentConfigFileErrors(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -232,6 +249,8 @@ func TestAgentConfigFileErrors(t *testing.T) {
 		{"нулевой период отправки", `{"report_interval": "0s"}`},
 		{"отрицательный период опроса", `{"poll_interval": "-1s"}`},
 		{"длительность словами", `{"report_interval": "раз в секунду"}`},
+		{"неизвестный протокол", `{"protocol": "udp"}`},
+		{"grpc без адреса", `{"protocol": "grpc"}`},
 	}
 
 	for _, c := range cases {

@@ -63,14 +63,35 @@ func newCollector() (*httptest.Server, func() []captured) {
 	}
 }
 
-func newAgent(serverURL, key string) *Agent {
-	return New(config.Agent{
+func newAgent(t testing.TB, serverURL, key string) *Agent {
+	t.Helper()
+	return newEncryptingAgent(t, serverURL, key, nil)
+}
+
+func newEncryptingAgent(t testing.TB, serverURL, key string, pub *rsa.PublicKey) *Agent {
+	t.Helper()
+
+	a, err := New(config.Agent{
 		Addr:           strings.TrimPrefix(serverURL, "http://"),
 		ReportInterval: time.Second,
 		PollInterval:   time.Second,
 		Key:            key,
 		RateLimit:      1,
-	}, nil, zap.NewNop())
+	}, pub, zap.NewNop())
+	require.NoError(t, err)
+
+	return a
+}
+
+func httpClientTransport(t *testing.T, a *Agent) *http.Transport {
+	t.Helper()
+
+	ht, ok := a.transport.(*httpTransport)
+	require.True(t, ok, "агент отправляет не по HTTP")
+	transport, ok := ht.client.Transport.(*http.Transport)
+	require.True(t, ok)
+
+	return transport
 }
 
 func report(t *testing.T, a *Agent) {
@@ -112,7 +133,7 @@ func unpack(t *testing.T, raw []byte) []models.Metrics {
 }
 
 func TestPoll(t *testing.T) {
-	a := newAgent("localhost:8080", "")
+	a := newAgent(t, "localhost:8080", "")
 	a.poll()
 	a.poll()
 
@@ -128,7 +149,7 @@ func TestPoll(t *testing.T) {
 }
 
 func TestPollSystem(t *testing.T) {
-	a := newAgent("localhost:8080", "")
+	a := newAgent(t, "localhost:8080", "")
 	a.pollSystem()
 
 	a.mu.RLock()
@@ -145,7 +166,7 @@ func TestPollSystem(t *testing.T) {
 }
 
 func TestSnapshotIncludesSystemGauges(t *testing.T) {
-	a := newAgent("localhost:8080", "")
+	a := newAgent(t, "localhost:8080", "")
 	a.poll()
 	a.pollSystem()
 
@@ -163,7 +184,7 @@ func TestSnapshotIncludesSystemGauges(t *testing.T) {
 }
 
 func TestSnapshotTakesPollCountOnce(t *testing.T) {
-	a := newAgent("localhost:8080", "")
+	a := newAgent(t, "localhost:8080", "")
 	a.poll()
 	a.poll()
 
@@ -175,7 +196,7 @@ func TestReport(t *testing.T) {
 	srv, dump := newCollector()
 	defer srv.Close()
 
-	a := newAgent(srv.URL, "")
+	a := newAgent(t, srv.URL, "")
 	a.poll()
 	report(t, a)
 
@@ -209,7 +230,7 @@ func TestReportSendsGzip(t *testing.T) {
 	srv, dump := newCollector()
 	defer srv.Close()
 
-	a := newAgent(srv.URL, "")
+	a := newAgent(t, srv.URL, "")
 	a.poll()
 	report(t, a)
 
@@ -232,7 +253,7 @@ func TestReportSignsBody(t *testing.T) {
 	srv, dump := newCollector()
 	defer srv.Close()
 
-	a := newAgent(srv.URL, "секрет")
+	a := newAgent(t, srv.URL, "секрет")
 	a.poll()
 	report(t, a)
 
@@ -254,7 +275,7 @@ func TestReportWithoutKeyDoesNotSign(t *testing.T) {
 	srv, dump := newCollector()
 	defer srv.Close()
 
-	a := newAgent(srv.URL, "")
+	a := newAgent(t, srv.URL, "")
 	a.poll()
 	report(t, a)
 
@@ -269,8 +290,8 @@ func TestAgentSendsSignedToRealServer(t *testing.T) {
 	defer srv.Close()
 
 	delta := int64(3)
-	a := newAgent(srv.URL, "секрет")
-	require.NoError(t, a.send(t.Context(), []models.Metrics{{ID: "PollCount", MType: models.Counter, Delta: &delta}}))
+	a := newAgent(t, srv.URL, "секрет")
+	require.NoError(t, a.transport.send(t.Context(), []models.Metrics{{ID: "PollCount", MType: models.Counter, Delta: &delta}}))
 
 	total, err := store.Counter(t.Context(), "PollCount")
 	require.NoError(t, err, "сервер отверг подписанный запрос")
@@ -294,8 +315,7 @@ func TestReportEncryptsBody(t *testing.T) {
 	defer srv.Close()
 
 	priv := privateKey(t)
-	a := newAgent(srv.URL, "")
-	a.pubKey = &priv.PublicKey
+	a := newEncryptingAgent(t, srv.URL, "", &priv.PublicKey)
 	a.poll()
 	report(t, a)
 
@@ -320,9 +340,8 @@ func TestAgentSendsEncryptedToRealServer(t *testing.T) {
 	defer srv.Close()
 
 	delta := int64(5)
-	a := newAgent(srv.URL, "секрет")
-	a.pubKey = &priv.PublicKey
-	require.NoError(t, a.send(t.Context(), []models.Metrics{{ID: "PollCount", MType: models.Counter, Delta: &delta}}))
+	a := newEncryptingAgent(t, srv.URL, "секрет", &priv.PublicKey)
+	require.NoError(t, a.transport.send(t.Context(), []models.Metrics{{ID: "PollCount", MType: models.Counter, Delta: &delta}}))
 
 	total, err := store.Counter(t.Context(), "PollCount")
 	require.NoError(t, err, "сервер не принял зашифрованный и подписанный запрос")
@@ -348,8 +367,8 @@ func TestSendMetricPayload(t *testing.T) {
 			srv, dump := newCollector()
 			defer srv.Close()
 
-			a := newAgent(srv.URL, "")
-			require.NoError(t, a.send(t.Context(), []models.Metrics{c.metric}))
+			a := newAgent(t, srv.URL, "")
+			require.NoError(t, a.transport.send(t.Context(), []models.Metrics{c.metric}))
 
 			got := dump()
 			require.Len(t, got, 1)
@@ -375,7 +394,7 @@ func TestReportResetsPollCount(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	a := newAgent(srv.URL, "")
+	a := newAgent(t, srv.URL, "")
 	a.poll()
 	a.poll()
 	report(t, a)
@@ -391,7 +410,7 @@ func TestReportKeepsPollCountOnFailure(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	a := newAgent(srv.URL, "")
+	a := newAgent(t, srv.URL, "")
 	a.poll()
 	a.poll()
 	report(t, a)
@@ -411,7 +430,7 @@ func TestRetriableSend(t *testing.T) {
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			assert.Equal(t, c.want, retriableSend(c.err))
+			assert.Equal(t, c.want, (&httpTransport{}).retriable(c.err))
 		})
 	}
 }
@@ -423,9 +442,9 @@ func TestSendReturnsErrorOnBadStatus(t *testing.T) {
 	defer srv.Close()
 
 	value := 1.0
-	a := newAgent(srv.URL, "")
+	a := newAgent(t, srv.URL, "")
 
-	err := a.send(t.Context(), []models.Metrics{{ID: "Alloc", MType: models.Gauge, Value: &value}})
+	err := a.transport.send(t.Context(), []models.Metrics{{ID: "Alloc", MType: models.Gauge, Value: &value}})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "500")
 }
@@ -435,7 +454,7 @@ func TestAgentSendsToRealServer(t *testing.T) {
 	srv := httptest.NewServer(handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil, netip.Prefix{}))
 	defer srv.Close()
 
-	a := newAgent(srv.URL, "")
+	a := newAgent(t, srv.URL, "")
 	a.poll()
 	report(t, a)
 
@@ -455,8 +474,8 @@ func TestSendSetsRealIP(t *testing.T) {
 	defer srv.Close()
 
 	value := 1.5
-	a := newAgent(srv.URL, "")
-	require.NoError(t, a.send(t.Context(), []models.Metrics{{ID: "Alloc", MType: models.Gauge, Value: &value}}))
+	a := newAgent(t, srv.URL, "")
+	require.NoError(t, a.transport.send(t.Context(), []models.Metrics{{ID: "Alloc", MType: models.Gauge, Value: &value}}))
 
 	got := requests()
 	require.Len(t, got, 1)
@@ -480,7 +499,7 @@ func TestAgentAndTrustedSubnet(t *testing.T) {
 			defer srv.Close()
 
 			value := 2.5
-			err := newAgent(srv.URL, "").send(t.Context(), []models.Metrics{{ID: "Alloc", MType: models.Gauge, Value: &value}})
+			err := newAgent(t, srv.URL, "").transport.send(t.Context(), []models.Metrics{{ID: "Alloc", MType: models.Gauge, Value: &value}})
 
 			_, readErr := store.Gauge(t.Context(), "Alloc")
 			if c.allowed {
@@ -518,16 +537,16 @@ func TestWorkersRespectRateLimit(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	a := New(config.Agent{
+	a, err := New(config.Agent{
 		Addr:           strings.TrimPrefix(srv.URL, "http://"),
 		ReportInterval: time.Second,
 		PollInterval:   time.Second,
 		RateLimit:      limit,
 	}, nil, zap.NewNop())
+	require.NoError(t, err)
 
-	transport, ok := a.client.Transport.(*http.Transport)
-	require.True(t, ok, "без транспорта не снять его лимит и параллелизм режет он, а не пул воркеров")
-	transport.MaxConnsPerHost = 0
+	// без снятого лимита транспорта параллелизм режет он, а не пул воркеров
+	httpClientTransport(t, a).MaxConnsPerHost = 0
 
 	jobs := make(chan reportJob, 9)
 	for range cap(jobs) {
@@ -545,15 +564,15 @@ func TestWorkersRespectRateLimit(t *testing.T) {
 }
 
 func TestNewLimitsConnectionsPerHost(t *testing.T) {
-	a := New(config.Agent{Addr: "localhost:8080", ReportInterval: 10 * time.Second, PollInterval: 2 * time.Second, RateLimit: 5}, nil, zap.NewNop())
+	a, err := New(config.Agent{Addr: "localhost:8080", ReportInterval: 10 * time.Second, PollInterval: 2 * time.Second, RateLimit: 5}, nil, zap.NewNop())
+	require.NoError(t, err)
 
-	transport, ok := a.client.Transport.(*http.Transport)
-	require.True(t, ok)
-	assert.Equal(t, 5, transport.MaxConnsPerHost, "лимит запросов не дошёл до транспорта")
+	assert.Equal(t, 5, httpClientTransport(t, a).MaxConnsPerHost, "лимит запросов не дошёл до транспорта")
 }
 
 func TestNewFallsBackToSingleWorker(t *testing.T) {
-	a := New(config.Agent{Addr: "localhost:8080", ReportInterval: 10 * time.Second, PollInterval: 2 * time.Second}, nil, zap.NewNop())
+	a, err := New(config.Agent{Addr: "localhost:8080", ReportInterval: 10 * time.Second, PollInterval: 2 * time.Second}, nil, zap.NewNop())
+	require.NoError(t, err)
 	assert.Equal(t, 1, a.rateLimit)
 }
 
@@ -584,7 +603,7 @@ func TestSplitFeedsEveryWorker(t *testing.T) {
 }
 
 func TestSnapshotStartsWithPollCount(t *testing.T) {
-	a := newAgent("localhost:8080", "")
+	a := newAgent(t, "localhost:8080", "")
 	a.poll()
 	a.pollSystem()
 
@@ -615,7 +634,7 @@ func TestSplitDoesNotCutBatchTooFine(t *testing.T) {
 }
 
 func TestReportLoopSplitsBatchIntoJobs(t *testing.T) {
-	a := newAgent("localhost:8080", "")
+	a := newAgent(t, "localhost:8080", "")
 	a.rateLimit = 4
 	a.reportInterval = 10 * time.Millisecond
 	a.poll()
@@ -656,7 +675,7 @@ func TestReportLoopSplitsBatchIntoJobs(t *testing.T) {
 }
 
 func TestReportLoopWaitsForQueueAndKeepsPollCount(t *testing.T) {
-	a := newAgent("localhost:8080", "")
+	a := newAgent(t, "localhost:8080", "")
 	a.reportInterval = 10 * time.Millisecond
 	a.poll()
 
@@ -689,7 +708,7 @@ func TestReportLoopWaitsForQueueAndKeepsPollCount(t *testing.T) {
 }
 
 func TestRunStopsOnCancel(t *testing.T) {
-	a := newAgent("127.0.0.1:1", "")
+	a := newAgent(t, "127.0.0.1:1", "")
 	a.pollInterval = 10 * time.Millisecond
 	a.reportInterval = 10 * time.Millisecond
 	a.shutdownTimeout = 50 * time.Millisecond
@@ -747,7 +766,7 @@ func TestRunDeliversInFlightBatchOnStop(t *testing.T) {
 			defer srv.Close()
 			defer releaseAll()
 
-			a := newAgent(srv.URL, "")
+			a := newAgent(t, srv.URL, "")
 			a.pollInterval = 10 * time.Millisecond
 			a.reportInterval = 20 * time.Millisecond
 
@@ -789,7 +808,7 @@ func TestRunSendsLastSnapshotOnStop(t *testing.T) {
 	srv := httptest.NewServer(handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil, netip.Prefix{}))
 	defer srv.Close()
 
-	a := newAgent(srv.URL, "")
+	a := newAgent(t, srv.URL, "")
 	a.pollInterval = 5 * time.Millisecond
 	a.reportInterval = time.Hour
 
@@ -871,12 +890,13 @@ func TestRunLastSnapshotWinsOverSlowBatch(t *testing.T) {
 	defer srv.Close()
 
 	// два воркера, чтобы последний снимок мог уйти параллельно со старым батчем
-	a := New(config.Agent{
+	a, err := New(config.Agent{
 		Addr:           strings.TrimPrefix(srv.URL, "http://"),
 		ReportInterval: time.Second,
 		PollInterval:   time.Second,
 		RateLimit:      2,
 	}, nil, zap.NewNop())
+	require.NoError(t, err)
 	a.pollInterval = 10 * time.Millisecond
 	a.reportInterval = 20 * time.Millisecond
 	a.gauges["Marker"] = 1
@@ -918,7 +938,7 @@ func TestRunGivesUpAfterShutdownTimeout(t *testing.T) {
 	defer srv.Close()
 	defer close(hang)
 
-	a := newAgent(srv.URL, "")
+	a := newAgent(t, srv.URL, "")
 	a.reportInterval = time.Hour
 	a.shutdownTimeout = 100 * time.Millisecond
 
