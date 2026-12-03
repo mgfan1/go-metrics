@@ -10,6 +10,9 @@ import (
 // Header называет HTTP-заголовок с IP-адресом хоста агента.
 const Header = "X-Real-IP"
 
+// MetadataKey называет ключ метаданных gRPC с IP-адресом хоста агента.
+const MetadataKey = "x-real-ip"
+
 // Local возвращает IP-адрес, с которого хост отправляет пакеты на addr, сами пакеты при этом не уходят.
 // Если имя хоста разрешается и в IPv4, и в IPv6, как localhost, берётся IPv4: сервер, запущенный на таком имени, слушает IPv4.
 func Local(addr string) (netip.Addr, error) {

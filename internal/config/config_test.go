@@ -15,7 +15,7 @@ import (
 func withArgs(t *testing.T, args ...string) {
 	t.Helper()
 
-	for _, name := range []string{"ADDRESS", "REPORT_INTERVAL", "POLL_INTERVAL", "KEY", "RATE_LIMIT", "STORE_INTERVAL", "FILE_STORAGE_PATH", "STORE_FILE", "RESTORE", "DATABASE_DSN", "AUDIT_FILE", "AUDIT_URL", "CRYPTO_KEY", "TRUSTED_SUBNET", "CONFIG"} {
+	for _, name := range []string{"ADDRESS", "REPORT_INTERVAL", "POLL_INTERVAL", "KEY", "RATE_LIMIT", "STORE_INTERVAL", "FILE_STORAGE_PATH", "STORE_FILE", "RESTORE", "DATABASE_DSN", "AUDIT_FILE", "AUDIT_URL", "CRYPTO_KEY", "TRUSTED_SUBNET", "GRPC_ADDRESS", "PROTOCOL", "CONFIG"} {
 		t.Setenv(name, "")
 		require.NoError(t, os.Unsetenv(name))
 	}
@@ -288,4 +288,60 @@ func TestAgentRejectsNonPositiveIntervals(t *testing.T) {
 
 	_, err := ParseAgent()
 	require.Error(t, err)
+}
+
+func TestAgentProtocol(t *testing.T) {
+	cases := []struct {
+		name     string
+		args     []string
+		env      map[string]string
+		protocol string
+		grpcAddr string
+	}{
+		{"по умолчанию HTTP", nil, nil, ProtocolHTTP, ""},
+		{"gRPC из флагов", []string{"-protocol", "grpc", "-grpc-address", "localhost:3200"}, nil, ProtocolGRPC, "localhost:3200"},
+		{"переменные окружения важнее флагов", []string{"-protocol", "http", "-grpc-address", "flag:3200"}, map[string]string{"PROTOCOL": "grpc", "GRPC_ADDRESS": "env:3200"}, ProtocolGRPC, "env:3200"},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			withArgs(t, c.args...)
+			for name, value := range c.env {
+				t.Setenv(name, value)
+			}
+
+			cfg, err := ParseAgent()
+			require.NoError(t, err)
+			assert.Equal(t, c.protocol, cfg.Protocol)
+			assert.Equal(t, c.grpcAddr, cfg.GRPCAddr)
+		})
+	}
+}
+
+func TestAgentBadProtocol(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{"неизвестный протокол", []string{"-protocol", "udp"}},
+		{"gRPC без адреса", []string{"-protocol", "grpc"}},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			withArgs(t, c.args...)
+
+			_, err := ParseAgent()
+			assert.Error(t, err)
+		})
+	}
+}
+
+func TestServerGRPCAddress(t *testing.T) {
+	withArgs(t, "-grpc-address", ":3200")
+	t.Setenv("GRPC_ADDRESS", "localhost:3300")
+
+	cfg, err := ParseServer()
+	require.NoError(t, err)
+	assert.Equal(t, "localhost:3300", cfg.GRPCAddr)
 }

@@ -19,6 +19,7 @@ type Server struct {
 	AuditURL      string        // адрес приёмника событий аудита
 	CryptoKey     string        // файл с приватным ключом RSA для расшифровки запросов
 	TrustedSubnet netip.Prefix  // подсеть агентов, от которых принимаются метрики, нулевая значит от всех
+	GRPCAddr      string        // адрес и порт gRPC-сервера, пустой значит gRPC выключен
 }
 
 // ParseServer читает настройки сервера: значения из файла конфигурации перекрываются флагами, флаги переменными окружения. Отрицательный период сохранения считается ошибкой.
@@ -36,6 +37,7 @@ func ParseServer() (Server, error) {
 	flag.StringVar(&cfg.AuditURL, "audit-url", "", "адрес приёмника событий аудита, без него отправка выключена")
 	flag.StringVar(&cfg.CryptoKey, "crypto-key", "", "файл с приватным ключом RSA, без него запросы не расшифровываются")
 	flag.TextVar(&cfg.TrustedSubnet, "t", netip.Prefix{}, "доверенная подсеть агентов в нотации CIDR, без неё метрики принимаются от всех")
+	flag.StringVar(&cfg.GRPCAddr, "grpc-address", "", "адрес и порт gRPC-сервера, без него gRPC выключен")
 	flag.StringVar(&configPath, "c", "", "файл конфигурации в формате JSON")
 	flag.StringVar(&configPath, "config", "", "файл конфигурации в формате JSON")
 	flag.Parse()
@@ -58,6 +60,7 @@ func ParseServer() (Server, error) {
 	envString("AUDIT_FILE", &cfg.AuditFile)
 	envString("AUDIT_URL", &cfg.AuditURL)
 	envString("CRYPTO_KEY", &cfg.CryptoKey)
+	envString("GRPC_ADDRESS", &cfg.GRPCAddr)
 
 	for _, err := range []error{
 		envSeconds("STORE_INTERVAL", &cfg.StoreInterval),
@@ -98,6 +101,7 @@ type serverFile struct {
 	AuditURL      *string       `json:"audit_url"`
 	CryptoKey     *string       `json:"crypto_key"`
 	TrustedSubnet *netip.Prefix `json:"trusted_subnet"`
+	GRPCAddress   *string       `json:"grpc_address"`
 }
 
 func (f serverFile) applyTo(cfg *Server, set map[string]bool) {
@@ -111,4 +115,5 @@ func (f serverFile) applyTo(cfg *Server, set map[string]bool) {
 	fromFile(set, "audit-url", f.AuditURL, &cfg.AuditURL)
 	fromFile(set, "crypto-key", f.CryptoKey, &cfg.CryptoKey)
 	fromFile(set, "t", f.TrustedSubnet, &cfg.TrustedSubnet)
+	fromFile(set, "grpc-address", f.GRPCAddress, &cfg.GRPCAddr)
 }

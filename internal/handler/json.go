@@ -17,27 +17,19 @@ func (h *MetricsHandler) UpdateJSON(w http.ResponseWriter, r *http.Request) {
 		middleware.BadBody(w, err, "некорректный JSON")
 		return
 	}
-	if m.ID == "" {
-		http.Error(w, "не задано имя метрики", http.StatusNotFound)
+	if err := m.Validate(); err != nil {
+		h.invalid(w, err)
 		return
 	}
 
 	switch m.MType {
 	case models.Gauge:
-		if m.Value == nil {
-			http.Error(w, "не задано значение gauge", http.StatusBadRequest)
-			return
-		}
 		if err := h.store.UpdateGauge(r.Context(), m.ID, *m.Value); err != nil {
 			h.storeFailed(w, err)
 			return
 		}
 		m.Delta = nil
 	case models.Counter:
-		if m.Delta == nil {
-			http.Error(w, "не задано значение counter", http.StatusBadRequest)
-			return
-		}
 		if err := h.store.AddCounter(r.Context(), m.ID, *m.Delta); err != nil {
 			h.storeFailed(w, err)
 			return
@@ -49,9 +41,6 @@ func (h *MetricsHandler) UpdateJSON(w http.ResponseWriter, r *http.Request) {
 		}
 		m.Delta = &total
 		m.Value = nil
-	default:
-		http.Error(w, "неизвестный тип метрики", http.StatusBadRequest)
-		return
 	}
 
 	h.audit(r, m)
@@ -70,24 +59,8 @@ func (h *MetricsHandler) UpdatesJSON(w http.ResponseWriter, r *http.Request) {
 	}
 
 	for _, m := range metrics {
-		if m.ID == "" {
-			http.Error(w, "не задано имя метрики", http.StatusNotFound)
-			return
-		}
-
-		switch m.MType {
-		case models.Gauge:
-			if m.Value == nil {
-				http.Error(w, "не задано значение gauge", http.StatusBadRequest)
-				return
-			}
-		case models.Counter:
-			if m.Delta == nil {
-				http.Error(w, "не задано значение counter", http.StatusBadRequest)
-				return
-			}
-		default:
-			http.Error(w, "неизвестный тип метрики", http.StatusBadRequest)
+		if err := m.Validate(); err != nil {
+			h.invalid(w, err)
 			return
 		}
 	}
