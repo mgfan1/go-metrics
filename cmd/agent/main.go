@@ -11,10 +11,19 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/mgfan1/go-metrics/internal/agent"
+	"github.com/mgfan1/go-metrics/internal/buildinfo"
 	"github.com/mgfan1/go-metrics/internal/config"
 )
 
+var (
+	buildVersion = "N/A"
+	buildDate    = "N/A"
+	buildCommit  = "N/A"
+)
+
 func main() {
+	buildinfo.Print(os.Stdout, buildVersion, buildDate, buildCommit)
+
 	logger, err := zap.NewProduction()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
