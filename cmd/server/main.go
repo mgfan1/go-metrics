@@ -136,8 +136,12 @@ func run(logger *zap.Logger) error {
 		logger.Info("аудит включён", zap.String("file", cfg.AuditFile), zap.String("url", cfg.AuditURL))
 	}
 
+	if cfg.TrustedSubnet.IsValid() {
+		logger.Info("метрики принимаются только из доверенной подсети", zap.Stringer("subnet", cfg.TrustedSubnet))
+	}
+
 	metrics := handler.New(repo, pinger, auditor, logger.With(zap.String("component", "handler")))
-	router := metrics.Router(logger.With(zap.String("component", "middleware")), cfg.Key, priv)
+	router := metrics.Router(logger.With(zap.String("component", "middleware")), cfg.Key, priv, cfg.TrustedSubnet)
 	srv := server.New(cfg.Addr, router, logger.With(zap.String("component", "server")))
 
 	if err := srv.Run(ctx); err != nil {

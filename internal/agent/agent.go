@@ -27,6 +27,7 @@ import (
 	"github.com/mgfan1/go-metrics/internal/crypt"
 	"github.com/mgfan1/go-metrics/internal/hash"
 	models "github.com/mgfan1/go-metrics/internal/model"
+	"github.com/mgfan1/go-metrics/internal/realip"
 	"github.com/mgfan1/go-metrics/internal/retry"
 )
 
@@ -48,6 +49,7 @@ type Agent struct {
 	shutdownTimeout time.Duration
 	signKey         string
 	pubKey          *rsa.PublicKey
+	realIP          string
 	rateLimit       int
 	client          *http.Client
 	mu              sync.RWMutex
@@ -66,6 +68,13 @@ func New(cfg config.Agent, pub *rsa.PublicKey, log *zap.Logger) *Agent {
 	transport.MaxIdleConnsPerHost = rateLimit
 	transport.MaxConnsPerHost = rateLimit
 
+	var ip string
+	if local, err := realip.Local(cfg.Addr); err != nil {
+		log.Warn("не определил IP-адрес хоста, заголовок X-Real-IP не отправляется", zap.Error(err))
+	} else {
+		ip = local.String()
+	}
+
 	return &Agent{
 		baseURL:         "http://" + cfg.Addr,
 		pollInterval:    cfg.PollInterval,
@@ -73,6 +82,7 @@ func New(cfg config.Agent, pub *rsa.PublicKey, log *zap.Logger) *Agent {
 		shutdownTimeout: shutdownTimeout,
 		signKey:         cfg.Key,
 		pubKey:          pub,
+		realIP:          ip,
 		rateLimit:       rateLimit,
 		client:          &http.Client{Timeout: 5 * time.Second, Transport: transport},
 		gauges:          make(map[string]float64),
@@ -318,6 +328,9 @@ func (a *Agent) send(ctx context.Context, batch []models.Metrics) error {
 	}
 	if sealedKey != "" {
 		req.Header.Set(crypt.Header, sealedKey)
+	}
+	if a.realIP != "" {
+		req.Header.Set(realip.Header, a.realIP)
 	}
 
 	resp, err := a.client.Do(req)

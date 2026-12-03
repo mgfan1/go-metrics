@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
+	"github.com/mgfan1/go-metrics/internal/hash"
 	"github.com/mgfan1/go-metrics/internal/storage"
 	"github.com/mgfan1/go-metrics/internal/storage/mocks"
 )
@@ -20,7 +22,7 @@ import (
 func newTestServer(t *testing.T) *httptest.Server {
 	t.Helper()
 	h := New(storage.NewMemStorage(), nil, nil, zap.NewNop())
-	return httptest.NewServer(h.Router(zap.NewNop(), "", nil))
+	return httptest.NewServer(h.Router(zap.NewNop(), "", nil, netip.Prefix{}))
 }
 
 func do(t *testing.T, ts *httptest.Server, method, path string) (int, string) {
@@ -120,7 +122,7 @@ func TestStorageErrorGivesServerError(t *testing.T) {
 			store := mocks.NewRepository(t)
 			c.expect(store)
 
-			ts := httptest.NewServer(New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil))
+			ts := httptest.NewServer(New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil, netip.Prefix{}))
 			defer ts.Close()
 
 			code, _ := do(t, ts, c.method, c.path)
@@ -133,7 +135,7 @@ func TestBatchStorageErrorGivesServerError(t *testing.T) {
 	store := mocks.NewRepository(t)
 	store.On("UpdateBatch", mock.Anything, mock.Anything).Return(errors.New("база упала"))
 
-	ts := httptest.NewServer(New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil))
+	ts := httptest.NewServer(New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil, netip.Prefix{}))
 	defer ts.Close()
 
 	resp, _ := postJSON(t, ts, "/updates/", `[{"id":"Alloc","type":"gauge","value":1.5}]`)
@@ -152,4 +154,64 @@ func TestListPage(t *testing.T) {
 	assert.Equal(t, http.StatusOK, code)
 	assert.True(t, strings.Contains(body, "Alloc"), "на странице нет Alloc")
 	assert.True(t, strings.Contains(body, "PollCount"), "на странице нет PollCount")
+}
+
+func TestTrustedSubnetGuardsOnlyUpdates(t *testing.T) {
+	store := storage.NewMemStorage()
+	require.NoError(t, store.UpdateGauge(t.Context(), "Alloc", 1.5))
+
+	ts := httptest.NewServer(New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil, netip.MustParsePrefix("10.0.0.0/8")))
+	defer ts.Close()
+
+	cases := []struct {
+		name   string
+		method string
+		path   string
+		ip     string
+		want   int
+	}{
+		{"обновление по URL без заголовка", http.MethodPost, "/update/gauge/Alloc/2", "", http.StatusForbidden},
+		{"обновление по URL вне подсети", http.MethodPost, "/update/gauge/Alloc/2", "192.168.1.10", http.StatusForbidden},
+		{"обновление по URL из подсети", http.MethodPost, "/update/gauge/Alloc/2", "10.1.2.3", http.StatusOK},
+		{"обновление JSON вне подсети", http.MethodPost, "/update/", "192.168.1.10", http.StatusForbidden},
+		{"батч вне подсети", http.MethodPost, "/updates/", "192.168.1.10", http.StatusForbidden},
+		{"чтение значения без заголовка", http.MethodGet, "/value/gauge/Alloc", "", http.StatusOK},
+		{"список метрик без заголовка", http.MethodGet, "/", "", http.StatusOK},
+		{"проверка базы без заголовка", http.MethodGet, "/ping", "", http.StatusOK},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			req, err := http.NewRequest(c.method, ts.URL+c.path, nil)
+			require.NoError(t, err)
+			if c.ip != "" {
+				req.Header.Set("X-Real-IP", c.ip)
+			}
+
+			resp, err := ts.Client().Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+
+			assert.Equal(t, c.want, resp.StatusCode)
+		})
+	}
+}
+
+func TestTrustedSubnetCheckedBeforeSignature(t *testing.T) {
+	store := storage.NewMemStorage()
+	ts := httptest.NewServer(New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "ключ", nil, netip.MustParsePrefix("10.0.0.0/8")))
+	defer ts.Close()
+
+	body := `[{"id":"Alloc","type":"gauge","value":1}]`
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/updates/", strings.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Real-IP", "192.168.1.10")
+	req.Header.Set(hash.Header, hash.Sign([]byte(body), "чужой ключ"))
+
+	resp, err := ts.Client().Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	assert.Equal(t, http.StatusForbidden, resp.StatusCode, "запрос вне подсети должен получить 403 раньше проверки подписи")
 }

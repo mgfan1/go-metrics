@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"runtime"
 	"strconv"
@@ -31,6 +32,7 @@ import (
 	"github.com/mgfan1/go-metrics/internal/handler"
 	"github.com/mgfan1/go-metrics/internal/hash"
 	models "github.com/mgfan1/go-metrics/internal/model"
+	"github.com/mgfan1/go-metrics/internal/realip"
 	"github.com/mgfan1/go-metrics/internal/storage"
 )
 
@@ -263,7 +265,7 @@ func TestReportWithoutKeyDoesNotSign(t *testing.T) {
 
 func TestAgentSendsSignedToRealServer(t *testing.T) {
 	store := storage.NewMemStorage()
-	srv := httptest.NewServer(handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "секрет", nil))
+	srv := httptest.NewServer(handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "секрет", nil, netip.Prefix{}))
 	defer srv.Close()
 
 	delta := int64(3)
@@ -314,7 +316,7 @@ func TestReportEncryptsBody(t *testing.T) {
 func TestAgentSendsEncryptedToRealServer(t *testing.T) {
 	priv := privateKey(t)
 	store := storage.NewMemStorage()
-	srv := httptest.NewServer(handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "секрет", priv))
+	srv := httptest.NewServer(handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "секрет", priv, netip.Prefix{}))
 	defer srv.Close()
 
 	delta := int64(5)
@@ -430,7 +432,7 @@ func TestSendReturnsErrorOnBadStatus(t *testing.T) {
 
 func TestAgentSendsToRealServer(t *testing.T) {
 	store := storage.NewMemStorage()
-	srv := httptest.NewServer(handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil))
+	srv := httptest.NewServer(handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil, netip.Prefix{}))
 	defer srv.Close()
 
 	a := newAgent(srv.URL, "")
@@ -446,6 +448,50 @@ func TestAgentSendsToRealServer(t *testing.T) {
 	d, err := store.Counter(ctx, "PollCount")
 	require.NoError(t, err, "сервер не сохранил PollCount")
 	assert.Equal(t, int64(1), d)
+}
+
+func TestSendSetsRealIP(t *testing.T) {
+	srv, requests := newCollector()
+	defer srv.Close()
+
+	value := 1.5
+	a := newAgent(srv.URL, "")
+	require.NoError(t, a.send(t.Context(), []models.Metrics{{ID: "Alloc", MType: models.Gauge, Value: &value}}))
+
+	got := requests()
+	require.Len(t, got, 1)
+	assert.Equal(t, "127.0.0.1", got[0].headers.Get(realip.Header))
+}
+
+func TestAgentAndTrustedSubnet(t *testing.T) {
+	cases := []struct {
+		name    string
+		subnet  netip.Prefix
+		allowed bool
+	}{
+		{"агент в доверенной подсети", netip.MustParsePrefix("127.0.0.0/8"), true},
+		{"агент вне доверенной подсети", netip.MustParsePrefix("10.0.0.0/8"), false},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			store := storage.NewMemStorage()
+			srv := httptest.NewServer(handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil, c.subnet))
+			defer srv.Close()
+
+			value := 2.5
+			err := newAgent(srv.URL, "").send(t.Context(), []models.Metrics{{ID: "Alloc", MType: models.Gauge, Value: &value}})
+
+			_, readErr := store.Gauge(t.Context(), "Alloc")
+			if c.allowed {
+				require.NoError(t, err)
+				assert.NoError(t, readErr)
+				return
+			}
+			assert.ErrorContains(t, err, "403")
+			assert.ErrorIs(t, readErr, storage.ErrNotFound)
+		})
+	}
 }
 
 func TestWorkersRespectRateLimit(t *testing.T) {
@@ -682,7 +728,7 @@ func TestRunDeliversInFlightBatchOnStop(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			store := storage.NewMemStorage()
-			router := handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil)
+			router := handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil, netip.Prefix{})
 
 			var requests atomic.Int32
 			release := make(chan struct{})
@@ -740,7 +786,7 @@ func TestRunDeliversInFlightBatchOnStop(t *testing.T) {
 
 func TestRunSendsLastSnapshotOnStop(t *testing.T) {
 	store := storage.NewMemStorage()
-	srv := httptest.NewServer(handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil))
+	srv := httptest.NewServer(handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil, netip.Prefix{}))
 	defer srv.Close()
 
 	a := newAgent(srv.URL, "")
@@ -796,7 +842,7 @@ func gaugeIn(raw []byte, name string) (float64, bool) {
 // Если последний снимок уходит, не дождавшись ответа на старый батч, на сервере остаётся старое значение.
 func TestRunLastSnapshotWinsOverSlowBatch(t *testing.T) {
 	store := storage.NewMemStorage()
-	router := handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil)
+	router := handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil, netip.Prefix{})
 
 	var holding atomic.Bool
 	slowArrived := make(chan struct{})

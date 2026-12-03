@@ -4,6 +4,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 
@@ -49,7 +50,7 @@ func TestRouterLimitsBody(t *testing.T) {
 
 			store := storage.NewMemStorage()
 			rec := httptest.NewRecorder()
-			New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), c.key, nil).ServeHTTP(rec, req)
+			New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), c.key, nil, netip.Prefix{}).ServeHTTP(rec, req)
 
 			assert.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
 
@@ -57,4 +58,14 @@ func TestRouterLimitsBody(t *testing.T) {
 			assert.Error(t, err, "батч больше предела не должен сохраниться")
 		})
 	}
+}
+
+func TestTrustedSubnetCheckedBeforeBodyLimit(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "/updates/", strings.NewReader(strings.Repeat("x", middleware.MaxBodySize+1)))
+	req.Header.Set("X-Real-IP", "192.168.1.10")
+
+	rec := httptest.NewRecorder()
+	New(storage.NewMemStorage(), nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil, netip.MustParsePrefix("10.0.0.0/8")).ServeHTTP(rec, req)
+
+	assert.Equal(t, http.StatusForbidden, rec.Code, "запрос вне подсети должен получить 403 раньше проверки размера")
 }

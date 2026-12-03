@@ -1,6 +1,7 @@
 package config
 
 import (
+	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
@@ -41,7 +42,8 @@ func TestServerConfigFile(t *testing.T) {
 		"crypto_key": "/file/private.pem",
 		"key": "ключ из файла",
 		"audit_file": "/file/audit.log",
-		"audit_url": "http://file/audit"
+		"audit_url": "http://file/audit",
+		"trusted_subnet": "10.0.0.0/8"
 	}`)
 	withArgs(t, "-c", path)
 
@@ -57,6 +59,7 @@ func TestServerConfigFile(t *testing.T) {
 		AuditFile:     "/file/audit.log",
 		AuditURL:      "http://file/audit",
 		CryptoKey:     "/file/private.pem",
+		TrustedSubnet: netip.MustParsePrefix("10.0.0.0/8"),
 	}, cfg)
 }
 
@@ -141,6 +144,15 @@ func TestServerRejectsNegativeStoreIntervalFromFile(t *testing.T) {
 	assert.ErrorContains(t, err, "период сохранения")
 }
 
+func TestServerFlagsBeatConfigFile(t *testing.T) {
+	path := writeConfig(t, `{"trusted_subnet": "10.0.0.0/8"}`)
+	withArgs(t, "-c", path, "-t", "192.168.0.0/16")
+
+	cfg, err := ParseServer()
+	require.NoError(t, err)
+	assert.Equal(t, netip.MustParsePrefix("192.168.0.0/16"), cfg.TrustedSubnet)
+}
+
 func TestConfigPathFromEnvBeatsFlag(t *testing.T) {
 	fromFlag := writeConfig(t, `{"address": "flag-file:8080"}`)
 	fromEnv := writeConfig(t, `{"address": "env-file:8080"}`)
@@ -163,6 +175,7 @@ func TestServerConfigFileErrors(t *testing.T) {
 		{"длительность без единицы", writeConfig(t, `{"store_interval": "10"}`)},
 		{"длительность числом", writeConfig(t, `{"store_interval": 10}`)},
 		{"строка вместо bool", writeConfig(t, `{"restore": "да"}`)},
+		{"подсеть без длины префикса", writeConfig(t, `{"trusted_subnet": "10.0.0.0"}`)},
 	}
 
 	for _, c := range cases {

@@ -3,6 +3,7 @@ package config
 import (
 	"flag"
 	"io"
+	"net/netip"
 	"os"
 	"testing"
 	"time"
@@ -14,7 +15,7 @@ import (
 func withArgs(t *testing.T, args ...string) {
 	t.Helper()
 
-	for _, name := range []string{"ADDRESS", "REPORT_INTERVAL", "POLL_INTERVAL", "KEY", "RATE_LIMIT", "STORE_INTERVAL", "FILE_STORAGE_PATH", "STORE_FILE", "RESTORE", "DATABASE_DSN", "AUDIT_FILE", "AUDIT_URL", "CRYPTO_KEY", "CONFIG"} {
+	for _, name := range []string{"ADDRESS", "REPORT_INTERVAL", "POLL_INTERVAL", "KEY", "RATE_LIMIT", "STORE_INTERVAL", "FILE_STORAGE_PATH", "STORE_FILE", "RESTORE", "DATABASE_DSN", "AUDIT_FILE", "AUDIT_URL", "CRYPTO_KEY", "TRUSTED_SUBNET", "CONFIG"} {
 		t.Setenv(name, "")
 		require.NoError(t, os.Unsetenv(name))
 	}
@@ -91,6 +92,45 @@ func TestServerCryptoKeyEnvBeatsFlag(t *testing.T) {
 	cfg, err := ParseServer()
 	require.NoError(t, err)
 	assert.Equal(t, "/env/private.pem", cfg.CryptoKey)
+}
+
+func TestServerTrustedSubnet(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+		env  map[string]string
+		want netip.Prefix
+	}{
+		{"по умолчанию выключена", nil, nil, netip.Prefix{}},
+		{"из флага", []string{"-t", "192.168.0.0/16"}, nil, netip.MustParsePrefix("192.168.0.0/16")},
+		{"переменная окружения важнее флага", []string{"-t", "192.168.0.0/16"}, map[string]string{"TRUSTED_SUBNET": "10.0.0.0/8"}, netip.MustParsePrefix("10.0.0.0/8")},
+		{"пустая переменная окружения выключает", []string{"-t", "192.168.0.0/16"}, map[string]string{"TRUSTED_SUBNET": ""}, netip.Prefix{}},
+		{"IPv6", []string{"-t", "2001:db8::/32"}, nil, netip.MustParsePrefix("2001:db8::/32")},
+		{"биты хоста обнуляются", []string{"-t", "10.1.2.3/8"}, nil, netip.MustParsePrefix("10.0.0.0/8")},
+		{"подсеть IPv4 в записи IPv6", []string{"-t", "::ffff:10.0.0.0/104"}, nil, netip.MustParsePrefix("10.0.0.0/8")},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			withArgs(t, c.args...)
+			for name, value := range c.env {
+				t.Setenv(name, value)
+			}
+
+			cfg, err := ParseServer()
+			require.NoError(t, err)
+			assert.Equal(t, c.want, cfg.TrustedSubnet)
+		})
+	}
+}
+
+func TestServerBadTrustedSubnet(t *testing.T) {
+	withArgs(t)
+	t.Setenv("TRUSTED_SUBNET", "10.0.0.0/33")
+
+	_, err := ParseServer()
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "TRUSTED_SUBNET")
 }
 
 func TestServerBadStoreInterval(t *testing.T) {
