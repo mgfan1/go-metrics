@@ -16,7 +16,7 @@ import (
 )
 
 func ExampleMetricsHandler_Update() {
-	router := handler.New(storage.NewMemStorage(), nil, nil, zap.NewNop()).Router(zap.NewNop(), "")
+	router := handler.New(storage.NewMemStorage(), nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil)
 
 	for _, path := range []string{"/update/counter/PollCount/5", "/update/counter/PollCount/3", "/update/gauge/Alloc/abc"} {
 		rec := httptest.NewRecorder()
@@ -38,7 +38,7 @@ func ExampleMetricsHandler_Update() {
 func ExampleMetricsHandler_Value() {
 	store := storage.NewMemStorage()
 	_ = store.UpdateGauge(context.Background(), "Alloc", 13.5)
-	router := handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "")
+	router := handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil)
 
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/value/gauge/Alloc", nil))
@@ -54,7 +54,7 @@ func ExampleMetricsHandler_Value() {
 }
 
 func ExampleMetricsHandler_UpdateJSON() {
-	router := handler.New(storage.NewMemStorage(), nil, nil, zap.NewNop()).Router(zap.NewNop(), "")
+	router := handler.New(storage.NewMemStorage(), nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil)
 
 	for _, body := range []string{
 		`{"id":"PollCount","type":"counter","delta":5}`,
@@ -74,7 +74,7 @@ func ExampleMetricsHandler_UpdateJSON() {
 }
 
 func ExampleMetricsHandler_UpdatesJSON() {
-	router := handler.New(storage.NewMemStorage(), nil, nil, zap.NewNop()).Router(zap.NewNop(), "")
+	router := handler.New(storage.NewMemStorage(), nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil)
 
 	batch := `[{"id":"Alloc","type":"gauge","value":13.5},
 		{"id":"PollCount","type":"counter","delta":2},
@@ -101,7 +101,7 @@ func ExampleMetricsHandler_UpdatesJSON() {
 func ExampleMetricsHandler_ValueJSON() {
 	store := storage.NewMemStorage()
 	_ = store.UpdateGauge(context.Background(), "HeapAlloc", 1024)
-	router := handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "")
+	router := handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/value/", strings.NewReader(`{"id":"HeapAlloc","type":"gauge"}`))
 	req.Header.Set("Content-Type", "application/json")
@@ -118,7 +118,7 @@ func ExampleMetricsHandler_List() {
 	store := storage.NewMemStorage()
 	_ = store.UpdateGauge(context.Background(), "Alloc", 13.5)
 	_ = store.AddCounter(context.Background(), "PollCount", 8)
-	router := handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "")
+	router := handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil)
 
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
@@ -140,7 +140,7 @@ func ExampleMetricsHandler_List() {
 }
 
 func ExampleMetricsHandler_Ping() {
-	router := handler.New(storage.NewMemStorage(), nil, nil, zap.NewNop()).Router(zap.NewNop(), "")
+	router := handler.New(storage.NewMemStorage(), nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil)
 
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ping", nil))
@@ -152,7 +152,7 @@ func ExampleMetricsHandler_Ping() {
 
 func ExampleMetricsHandler_Router() {
 	const key = "секрет"
-	router := handler.New(storage.NewMemStorage(), nil, nil, zap.NewNop()).Router(zap.NewNop(), key)
+	router := handler.New(storage.NewMemStorage(), nil, nil, zap.NewNop()).Router(zap.NewNop(), key, nil)
 
 	body := []byte(`[{"id":"Alloc","type":"gauge","value":13.5}]`)
 	for _, signature := range []string{hash.Sign(body, key), hash.Sign(body, "чужой ключ")} {

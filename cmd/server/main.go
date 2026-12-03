@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"crypto/rsa"
 	"database/sql"
 	"fmt"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"github.com/mgfan1/go-metrics/internal/audit"
 	"github.com/mgfan1/go-metrics/internal/buildinfo"
 	"github.com/mgfan1/go-metrics/internal/config"
+	"github.com/mgfan1/go-metrics/internal/crypt"
 	"github.com/mgfan1/go-metrics/internal/handler"
 	"github.com/mgfan1/go-metrics/internal/server"
 	"github.com/mgfan1/go-metrics/internal/storage"
@@ -50,6 +52,15 @@ func run(logger *zap.Logger) error {
 	cfg, err := config.ParseServer()
 	if err != nil {
 		return err
+	}
+
+	var priv *rsa.PrivateKey
+	if cfg.CryptoKey != "" {
+		priv, err = crypt.LoadPrivateKey(cfg.CryptoKey)
+		if err != nil {
+			return err
+		}
+		logger.Info("зашифрованные запросы расшифровываются приватным ключом", zap.String("file", cfg.CryptoKey))
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -124,7 +135,7 @@ func run(logger *zap.Logger) error {
 	}
 
 	metrics := handler.New(repo, pinger, auditor, logger.With(zap.String("component", "handler")))
-	router := metrics.Router(logger.With(zap.String("component", "middleware")), cfg.Key)
+	router := metrics.Router(logger.With(zap.String("component", "middleware")), cfg.Key, priv)
 	srv := server.New(cfg.Addr, router, logger.With(zap.String("component", "server")))
 
 	if err := srv.Run(ctx); err != nil {

@@ -2,7 +2,9 @@
 package agent
 
 import (
+	"bytes"
 	"context"
+	"crypto/rsa"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +24,7 @@ import (
 
 	"github.com/mgfan1/go-metrics/internal/compress"
 	"github.com/mgfan1/go-metrics/internal/config"
+	"github.com/mgfan1/go-metrics/internal/crypt"
 	"github.com/mgfan1/go-metrics/internal/hash"
 	models "github.com/mgfan1/go-metrics/internal/model"
 	"github.com/mgfan1/go-metrics/internal/retry"
@@ -40,6 +43,7 @@ type Agent struct {
 	pollInterval   time.Duration
 	reportInterval time.Duration
 	signKey        string
+	pubKey         *rsa.PublicKey
 	rateLimit      int
 	client         *http.Client
 	mu             sync.RWMutex
@@ -49,8 +53,8 @@ type Agent struct {
 	retrier        *retry.Retrier
 }
 
-// New создаёт агента по конфигурации cfg.
-func New(cfg config.Agent, log *zap.Logger) *Agent {
+// New создаёт агента по конфигурации cfg, с ключом pub тела запросов шифруются, nil отправляет их открытыми.
+func New(cfg config.Agent, pub *rsa.PublicKey, log *zap.Logger) *Agent {
 	rateLimit := max(cfg.RateLimit, 1)
 
 	transport := http.DefaultTransport.(*http.Transport).Clone()
@@ -63,6 +67,7 @@ func New(cfg config.Agent, log *zap.Logger) *Agent {
 		pollInterval:   time.Duration(cfg.PollInterval) * time.Second,
 		reportInterval: time.Duration(cfg.ReportInterval) * time.Second,
 		signKey:        cfg.Key,
+		pubKey:         pub,
 		rateLimit:      rateLimit,
 		client:         &http.Client{Timeout: 5 * time.Second, Transport: transport},
 		gauges:         make(map[string]float64),
@@ -276,7 +281,16 @@ func (a *Agent) send(ctx context.Context, batch []models.Metrics) error {
 		return err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.baseURL+"/updates/", compressed)
+	payload := compressed.Bytes()
+	var sealedKey string
+	if a.pubKey != nil {
+		sealedKey, payload, err = crypt.Encrypt(a.pubKey, payload)
+		if err != nil {
+			return err
+		}
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.baseURL+"/updates/", bytes.NewReader(payload))
 	if err != nil {
 		return err
 	}
@@ -284,6 +298,9 @@ func (a *Agent) send(ctx context.Context, batch []models.Metrics) error {
 	req.Header.Set("Content-Encoding", "gzip")
 	if a.signKey != "" {
 		req.Header.Set(hash.Header, hash.Sign(body, a.signKey))
+	}
+	if sealedKey != "" {
+		req.Header.Set(crypt.Header, sealedKey)
 	}
 
 	resp, err := a.client.Do(req)

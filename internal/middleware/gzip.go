@@ -72,7 +72,7 @@ func compressible(contentType string) bool {
 		strings.Contains(contentType, "text/html")
 }
 
-// Gzip распаковывает тела запросов в gzip и сжимает ответы JSON и HTML для клиентов, которые принимают gzip.
+// Gzip распаковывает тела запросов в gzip, не больше MaxBodySize после распаковки, и сжимает ответы JSON и HTML для клиентов, которые принимают gzip.
 func Gzip(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.Header.Get("Content-Encoding"), "gzip") {
@@ -80,10 +80,11 @@ func Gzip(next http.Handler) http.Handler {
 			defer gzipReaders.Put(gr)
 
 			if err := gr.open(r.Body); err != nil {
-				http.Error(w, "не удалось распаковать тело запроса", http.StatusBadRequest)
+				BadBody(w, err, "не удалось распаковать тело запроса")
 				return
 			}
-			r.Body = &gr.zr
+			// сжатое тело уже ограничено LimitBody, но распакованное может оказаться в сотни раз больше
+			r.Body = http.MaxBytesReader(w, &gr.zr, MaxBodySize)
 		}
 
 		if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {

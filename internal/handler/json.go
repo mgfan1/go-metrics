@@ -6,6 +6,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/mgfan1/go-metrics/internal/middleware"
 	models "github.com/mgfan1/go-metrics/internal/model"
 )
 
@@ -13,7 +14,7 @@ import (
 func (h *MetricsHandler) UpdateJSON(w http.ResponseWriter, r *http.Request) {
 	var m models.Metrics
 	if err := json.NewDecoder(r.Body).Decode(&m); err != nil {
-		http.Error(w, "некорректный JSON", http.StatusBadRequest)
+		middleware.BadBody(w, err, "некорректный JSON")
 		return
 	}
 	if m.ID == "" {
@@ -61,7 +62,7 @@ func (h *MetricsHandler) UpdateJSON(w http.ResponseWriter, r *http.Request) {
 func (h *MetricsHandler) UpdatesJSON(w http.ResponseWriter, r *http.Request) {
 	var metrics []models.Metrics
 	if err := json.NewDecoder(r.Body).Decode(&metrics); err != nil {
-		http.Error(w, "некорректный JSON", http.StatusBadRequest)
+		middleware.BadBody(w, err, "некорректный JSON")
 		return
 	}
 	if metrics == nil {
@@ -104,7 +105,7 @@ func (h *MetricsHandler) UpdatesJSON(w http.ResponseWriter, r *http.Request) {
 func (h *MetricsHandler) ValueJSON(w http.ResponseWriter, r *http.Request) {
 	var m models.Metrics
 	if err := json.NewDecoder(r.Body).Decode(&m); err != nil {
-		http.Error(w, "некорректный JSON", http.StatusBadRequest)
+		middleware.BadBody(w, err, "некорректный JSON")
 		return
 	}
 

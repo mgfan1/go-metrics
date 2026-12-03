@@ -12,6 +12,7 @@ type Agent struct {
 	PollInterval   int    // период опроса в секундах
 	Key            string // ключ подписи отправляемых данных
 	RateLimit      int    // предел одновременных запросов к серверу
+	CryptoKey      string // файл с публичным ключом RSA сервера для шифрования
 }
 
 // ParseAgent читает настройки агента и проверяет, что периоды больше нуля.
@@ -23,10 +24,12 @@ func ParseAgent() (Agent, error) {
 	flag.IntVar(&cfg.PollInterval, "p", 2, "период опроса метрик, сек")
 	flag.StringVar(&cfg.Key, "k", "", "ключ подписи передаваемых данных")
 	flag.IntVar(&cfg.RateLimit, "l", 1, "число одновременных запросов к серверу")
+	flag.StringVar(&cfg.CryptoKey, "crypto-key", "", "файл с публичным ключом RSA сервера, без него метрики не шифруются")
 	flag.Parse()
 
 	envString("ADDRESS", &cfg.Addr)
 	envString("KEY", &cfg.Key)
+	envString("CRYPTO_KEY", &cfg.CryptoKey)
 
 	for _, err := range []error{
 		envInt("REPORT_INTERVAL", &cfg.ReportInterval),

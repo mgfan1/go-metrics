@@ -98,7 +98,7 @@ func HashCheck(key string, log *zap.Logger) func(http.Handler) http.Handler {
 
 			if _, err := buf.ReadFrom(r.Body); err != nil {
 				log.Warn("не прочитал тело запроса", zap.Error(err))
-				http.Error(w, "не прочитал тело запроса", http.StatusBadRequest)
+				BadBody(w, err, "не прочитал тело запроса")
 				return
 			}
 			body := buf.Bytes()
