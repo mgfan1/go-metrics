@@ -64,8 +64,8 @@ func New(cfg config.Agent, pub *rsa.PublicKey, log *zap.Logger) *Agent {
 
 	return &Agent{
 		baseURL:        "http://" + cfg.Addr,
-		pollInterval:   time.Duration(cfg.PollInterval) * time.Second,
-		reportInterval: time.Duration(cfg.ReportInterval) * time.Second,
+		pollInterval:   cfg.PollInterval,
+		reportInterval: cfg.ReportInterval,
 		signKey:        cfg.Key,
 		pubKey:         pub,
 		rateLimit:      rateLimit,
