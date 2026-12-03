@@ -53,6 +53,8 @@ func TestUpdateStatuses(t *testing.T) {
 		{"отрицательный gauge", "/update/gauge/Temp/-7.25", http.StatusOK},
 		{"неизвестный тип", "/update/unknown/x/1", http.StatusBadRequest},
 		{"gauge не число", "/update/gauge/Alloc/foo", http.StatusBadRequest},
+		{"gauge NaN", "/update/gauge/Alloc/NaN", http.StatusBadRequest},
+		{"gauge бесконечность", "/update/gauge/Alloc/+Inf", http.StatusBadRequest},
 		{"counter дробный", "/update/counter/PollCount/1.5", http.StatusBadRequest},
 		{"нет значения", "/update/counter/PollCount", http.StatusNotFound},
 	}

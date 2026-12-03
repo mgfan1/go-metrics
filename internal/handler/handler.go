@@ -59,6 +59,11 @@ func (h *MetricsHandler) Update(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "gauge должен быть числом", http.StatusBadRequest)
 			return
 		}
+		// ParseFloat принимает NaN и Inf, их отсекает общая проверка метрики
+		if err := (models.Metrics{ID: name, MType: models.Gauge, Value: &v}).Validate(); err != nil {
+			h.invalid(w, err)
+			return
+		}
 		if err := h.store.UpdateGauge(r.Context(), name, v); err != nil {
 			h.storeFailed(w, err)
 			return
@@ -107,6 +112,15 @@ func (h *MetricsHandler) Value(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.Error(w, "неизвестный тип метрики", http.StatusBadRequest)
 	}
+}
+
+// invalid отвечает на метрику, не прошедшую проверку: без имени 404, как требует API, остальное 400.
+func (h *MetricsHandler) invalid(w http.ResponseWriter, err error) {
+	code := http.StatusBadRequest
+	if errors.Is(err, models.ErrNoName) {
+		code = http.StatusNotFound
+	}
+	http.Error(w, err.Error(), code)
 }
 
 func (h *MetricsHandler) storeFailed(w http.ResponseWriter, err error) {
