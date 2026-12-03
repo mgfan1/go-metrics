@@ -145,6 +145,24 @@ func TestPGUpdateBatchWithDuplicates(t *testing.T) {
 	assert.Equal(t, 42.1, value)
 }
 
+func TestCollapseBatch(t *testing.T) {
+	batch := []models.Metrics{
+		counter("PollCount", 5),
+		gauge("Alloc", 1.5),
+		counter("PollCount", 3),
+		gauge("Alloc", 42.1),
+		counter("Alloc", 4),
+		{ID: "Lost", MType: models.Gauge},
+		{ID: "Lost", MType: models.Counter},
+	}
+
+	assert.Equal(t, []models.Metrics{
+		counter("Alloc", 4),
+		counter("PollCount", 8),
+		gauge("Alloc", 42.1),
+	}, collapseBatch(batch))
+}
+
 func TestPGUpdateBatchEmpty(t *testing.T) {
 	ctx := t.Context()
 	s := newPGStorage(t)
