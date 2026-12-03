@@ -4,6 +4,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -19,7 +20,7 @@ const key = "ключ"
 func newSignedServer(t *testing.T) *httptest.Server {
 	t.Helper()
 	h := New(storage.NewMemStorage(), nil, nil, zap.NewNop())
-	return httptest.NewServer(h.Router(zap.NewNop(), key, nil))
+	return httptest.NewServer(h.Router(zap.NewNop(), key, nil, netip.Prefix{}))
 }
 
 func TestHashRejectsGzipBatchWithBadSignature(t *testing.T) {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -48,7 +49,7 @@ func serveOK(b *testing.B, router http.Handler, req *http.Request) {
 }
 
 func BenchmarkUpdatesFromAgent(b *testing.B) {
-	router := New(storage.NewMemStorage(), nil, nil, zap.NewNop()).Router(zap.NewNop(), benchKey, nil)
+	router := New(storage.NewMemStorage(), nil, nil, zap.NewNop()).Router(zap.NewNop(), benchKey, nil, netip.Prefix{})
 
 	body, err := json.Marshal(agentBatch(b))
 	require.NoError(b, err)
@@ -66,7 +67,7 @@ func BenchmarkUpdatesFromAgent(b *testing.B) {
 }
 
 func BenchmarkUpdateJSON(b *testing.B) {
-	router := New(storage.NewMemStorage(), nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil)
+	router := New(storage.NewMemStorage(), nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil, netip.Prefix{})
 	body := []byte(`{"id":"PollCount","type":"counter","delta":1}`)
 
 	for b.Loop() {
@@ -79,7 +80,7 @@ func BenchmarkUpdateJSON(b *testing.B) {
 func BenchmarkValue(b *testing.B) {
 	store := storage.NewMemStorage()
 	require.NoError(b, store.UpdateBatch(b.Context(), agentBatch(b)))
-	router := New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil)
+	router := New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil, netip.Prefix{})
 
 	for b.Loop() {
 		serveOK(b, router, httptest.NewRequest(http.MethodGet, "/value/gauge/HeapAlloc", nil))
@@ -89,7 +90,7 @@ func BenchmarkValue(b *testing.B) {
 func BenchmarkListPage(b *testing.B) {
 	store := storage.NewMemStorage()
 	require.NoError(b, store.UpdateBatch(b.Context(), agentBatch(b)))
-	router := New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil)
+	router := New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil, netip.Prefix{})
 
 	for b.Loop() {
 		req := httptest.NewRequest(http.MethodGet, "/", nil)

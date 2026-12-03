@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -53,7 +54,7 @@ func TestPingRoute(t *testing.T) {
 	db.On("PingContext", mock.Anything).Return(nil)
 
 	h := New(storage.NewMemStorage(), db, nil, zap.NewNop())
-	ts := httptest.NewServer(h.Router(zap.NewNop(), "", nil))
+	ts := httptest.NewServer(h.Router(zap.NewNop(), "", nil, netip.Prefix{}))
 	defer ts.Close()
 
 	code, body := do(t, ts, http.MethodGet, "/ping")

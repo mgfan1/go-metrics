@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -65,7 +66,7 @@ func TestAuditAfterStoredMetrics(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				spy := &auditSpy{}
-				router := New(storage.NewMemStorage(), nil, spy, zap.NewNop()).Router(zap.NewNop(), "", nil)
+				router := New(storage.NewMemStorage(), nil, spy, zap.NewNop()).Router(zap.NewNop(), "", nil, netip.Prefix{})
 
 				require.Equal(t, http.StatusOK, serve(router, c.path, c.body))
 
@@ -96,7 +97,7 @@ func TestNoAuditWithoutStoredMetrics(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			spy := &auditSpy{}
-			router := New(storage.NewMemStorage(), nil, spy, zap.NewNop()).Router(zap.NewNop(), "", nil)
+			router := New(storage.NewMemStorage(), nil, spy, zap.NewNop()).Router(zap.NewNop(), "", nil, netip.Prefix{})
 
 			require.Equal(t, c.want, serve(router, c.path, c.body))
 			assert.Empty(t, spy.got())
@@ -130,7 +131,7 @@ func TestNoAuditWhenStorageFails(t *testing.T) {
 			c.expect(store)
 
 			spy := &auditSpy{}
-			router := New(store, nil, spy, zap.NewNop()).Router(zap.NewNop(), "", nil)
+			router := New(store, nil, spy, zap.NewNop()).Router(zap.NewNop(), "", nil, netip.Prefix{})
 
 			require.Equal(t, http.StatusInternalServerError, serve(router, c.path, c.body))
 			assert.Empty(t, spy.got())

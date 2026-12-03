@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding"
 	"fmt"
 	"math"
 	"os"
@@ -71,6 +72,19 @@ func envSeconds(name string, dst *time.Duration) error {
 	}
 
 	if err := (secondsValue{dst}).Set(v); err != nil {
+		return fmt.Errorf("%s: %w", name, err)
+	}
+
+	return nil
+}
+
+func envText(name string, dst encoding.TextUnmarshaler) error {
+	v, ok := os.LookupEnv(name)
+	if !ok {
+		return nil
+	}
+
+	if err := dst.UnmarshalText([]byte(v)); err != nil {
 		return fmt.Errorf("%s: %w", name, err)
 	}
 
