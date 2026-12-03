@@ -32,6 +32,7 @@ func (s *Server) Run(ctx context.Context) error {
 
 	go func() {
 		<-ctx.Done()
+		s.log.Info("сервер останавливается, дожидаюсь начатых запросов", zap.String("cause", context.Cause(ctx).Error()))
 
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()

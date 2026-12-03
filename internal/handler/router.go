@@ -1,17 +1,21 @@
 package handler
 
 import (
+	"crypto/rsa"
+
 	"github.com/go-chi/chi/v5"
 	"go.uber.org/zap"
 
 	"github.com/mgfan1/go-metrics/internal/middleware"
 )
 
-// Router собирает маршруты API с логированием, gzip и подписью, пустой key подпись отключает.
-func (h *MetricsHandler) Router(log *zap.Logger, key string) chi.Router {
+// Router собирает маршруты API с логированием, ограничением размера тела, расшифровкой, gzip и подписью, пустой key отключает подпись, nil priv отключает расшифровку.
+func (h *MetricsHandler) Router(log *zap.Logger, key string, priv *rsa.PrivateKey) chi.Router {
 	r := chi.NewRouter()
 
 	r.Use(middleware.Logging(log))
+	r.Use(middleware.LimitBody)
+	r.Use(middleware.Decrypt(priv, log))
 	r.Use(middleware.Gzip)
 	r.Use(middleware.HashSign(key))
 	r.Use(middleware.HashCheck(key, log))
