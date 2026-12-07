@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"crypto/rsa"
 	"fmt"
 	"os"
 	"os/signal"
@@ -13,6 +14,7 @@ import (
 	"github.com/mgfan1/go-metrics/internal/agent"
 	"github.com/mgfan1/go-metrics/internal/buildinfo"
 	"github.com/mgfan1/go-metrics/internal/config"
+	"github.com/mgfan1/go-metrics/internal/crypt"
 )
 
 var (
@@ -46,12 +48,24 @@ func run(logger *zap.Logger) error {
 		return err
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	var pub *rsa.PublicKey
+	if cfg.CryptoKey != "" {
+		pub, err = crypt.LoadPublicKey(cfg.CryptoKey)
+		if err != nil {
+			return err
+		}
+		logger.Info("метрики шифруются публичным ключом", zap.String("file", cfg.CryptoKey))
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT)
 	defer stop()
+	// после первого сигнала перехват снимаем, чтобы второй завершил процесс сразу
+	context.AfterFunc(ctx, stop)
 
 	logger.Info("агент запущен")
 
-	agent.New(cfg, logger.With(zap.String("component", "agent"))).Run(ctx)
+	agent.New(cfg, pub, logger.With(zap.String("component", "agent"))).Run(ctx)
 
+	logger.Info("агент остановлен")
 	return nil
 }

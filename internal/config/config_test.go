@@ -2,8 +2,10 @@ package config
 
 import (
 	"flag"
+	"io"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -12,7 +14,7 @@ import (
 func withArgs(t *testing.T, args ...string) {
 	t.Helper()
 
-	for _, name := range []string{"ADDRESS", "REPORT_INTERVAL", "POLL_INTERVAL", "KEY", "RATE_LIMIT", "STORE_INTERVAL", "FILE_STORAGE_PATH", "RESTORE", "DATABASE_DSN", "AUDIT_FILE", "AUDIT_URL"} {
+	for _, name := range []string{"ADDRESS", "REPORT_INTERVAL", "POLL_INTERVAL", "KEY", "RATE_LIMIT", "STORE_INTERVAL", "FILE_STORAGE_PATH", "STORE_FILE", "RESTORE", "DATABASE_DSN", "AUDIT_FILE", "AUDIT_URL", "CRYPTO_KEY", "CONFIG"} {
 		t.Setenv(name, "")
 		require.NoError(t, os.Unsetenv(name))
 	}
@@ -74,6 +76,23 @@ func TestServerAuditEnvBeatsFlags(t *testing.T) {
 	assert.Equal(t, "http://audit.local/events", cfg.AuditURL)
 }
 
+func TestServerCryptoKeyFromFlag(t *testing.T) {
+	withArgs(t, "-crypto-key", "/keys/private.pem")
+
+	cfg, err := ParseServer()
+	require.NoError(t, err)
+	assert.Equal(t, "/keys/private.pem", cfg.CryptoKey)
+}
+
+func TestServerCryptoKeyEnvBeatsFlag(t *testing.T) {
+	withArgs(t, "-crypto-key", "/flag/private.pem")
+	t.Setenv("CRYPTO_KEY", "/env/private.pem")
+
+	cfg, err := ParseServer()
+	require.NoError(t, err)
+	assert.Equal(t, "/env/private.pem", cfg.CryptoKey)
+}
+
 func TestServerBadStoreInterval(t *testing.T) {
 	withArgs(t)
 	t.Setenv("STORE_INTERVAL", "не число")
@@ -81,6 +100,68 @@ func TestServerBadStoreInterval(t *testing.T) {
 	_, err := ParseServer()
 	require.Error(t, err)
 	assert.ErrorContains(t, err, "STORE_INTERVAL")
+}
+
+func TestParseSeconds(t *testing.T) {
+	cases := []struct {
+		in      string
+		want    time.Duration
+		wantErr bool
+	}{
+		{in: "0", want: 0},
+		{in: "300", want: 300 * time.Second},
+		{in: "9223372036", want: 9223372036 * time.Second},
+		{in: "9223372037", wantErr: true},
+		{in: "18446744074", wantErr: true}, // без проверки умножение дало бы 290 мс
+		{in: "99999999999999999999", wantErr: true},
+		{in: "-1", wantErr: true},
+		{in: "5s", wantErr: true},
+	}
+
+	for _, c := range cases {
+		t.Run(c.in, func(t *testing.T) {
+			got, err := parseSeconds(c.in)
+			if c.wantErr {
+				assert.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, c.want, got)
+		})
+	}
+}
+
+func TestSecondsOutOfRangeRejectedByFlagAndEnv(t *testing.T) {
+	// на секунду больше, чем вмещает time.Duration: без проверки умножение дало бы отрицательный интервал
+	const tooLong = "9223372037"
+
+	t.Run("флаг", func(t *testing.T) {
+		d := 300 * time.Second
+		flags := flag.NewFlagSet("server", flag.ContinueOnError)
+		flags.SetOutput(io.Discard)
+		flags.Var(secondsValue{&d}, "i", "")
+
+		assert.Error(t, flags.Parse([]string{"-i", tooLong}))
+		assert.Equal(t, 300*time.Second, d, "отклонённый флаг не должен менять значение")
+	})
+
+	cases := []struct {
+		env   string
+		parse func() error
+	}{
+		{"STORE_INTERVAL", func() error { _, err := ParseServer(); return err }},
+		{"REPORT_INTERVAL", func() error { _, err := ParseAgent(); return err }},
+		{"POLL_INTERVAL", func() error { _, err := ParseAgent(); return err }},
+	}
+
+	for _, c := range cases {
+		t.Run(c.env, func(t *testing.T) {
+			withArgs(t)
+			t.Setenv(c.env, tooLong)
+
+			assert.ErrorContains(t, c.parse(), c.env)
+		})
+	}
 }
 
 func TestServerBadRestore(t *testing.T) {
@@ -108,7 +189,7 @@ func TestAgentEnvBeatsFlag(t *testing.T) {
 	cfg, err := ParseAgent()
 	require.NoError(t, err)
 	assert.Equal(t, "настоящий ключ", cfg.Key)
-	assert.Equal(t, 5, cfg.ReportInterval)
+	assert.Equal(t, 5*time.Second, cfg.ReportInterval)
 }
 
 func TestAgentRateLimitFromFlag(t *testing.T) {
@@ -143,6 +224,23 @@ func TestAgentBadRateLimit(t *testing.T) {
 	_, err := ParseAgent()
 	require.Error(t, err)
 	assert.ErrorContains(t, err, "RATE_LIMIT")
+}
+
+func TestAgentCryptoKeyFromFlag(t *testing.T) {
+	withArgs(t, "-crypto-key", "/keys/public.pem")
+
+	cfg, err := ParseAgent()
+	require.NoError(t, err)
+	assert.Equal(t, "/keys/public.pem", cfg.CryptoKey)
+}
+
+func TestAgentCryptoKeyEnvBeatsFlag(t *testing.T) {
+	withArgs(t, "-crypto-key", "/flag/public.pem")
+	t.Setenv("CRYPTO_KEY", "/env/public.pem")
+
+	cfg, err := ParseAgent()
+	require.NoError(t, err)
+	assert.Equal(t, "/env/public.pem", cfg.CryptoKey)
 }
 
 func TestAgentRejectsNonPositiveIntervals(t *testing.T) {
