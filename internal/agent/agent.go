@@ -17,8 +17,8 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/mgfan1/go-metrics/internal/config"
+	"github.com/mgfan1/go-metrics/internal/idempotency"
 	models "github.com/mgfan1/go-metrics/internal/model"
-	"github.com/mgfan1/go-metrics/internal/realip"
 	"github.com/mgfan1/go-metrics/internal/retry"
 )
 
@@ -29,14 +29,20 @@ const (
 )
 
 type reportJob struct {
+	key   string
 	batch []models.Metrics
-	delta int64
 }
 
 type transport interface {
-	send(ctx context.Context, batch []models.Metrics) error
+	send(ctx context.Context, key string, batch []models.Metrics) error
 	retriable(err error) bool
 	close()
+}
+
+type pendingPollCount struct {
+	mu    sync.Mutex
+	key   string
+	delta int64
 }
 
 // Agent опрашивает метрики и отправляет их на сервер батчами через пул воркеров.
@@ -49,11 +55,12 @@ type Agent struct {
 	mu              sync.RWMutex
 	gauges          map[string]float64
 	pollCount       atomic.Int64
+	pending         pendingPollCount
 	log             *zap.Logger
 	retrier         *retry.Retrier
 }
 
-// New создаёт агента, который отправляет метрики по протоколу из cfg, пустой протокол значит HTTP. С ключом pub тела HTTP-запросов шифруются, nil отправляет их открытыми.
+// New создаёт агента по конфигурации cfg, с ключом pub тела HTTP-запросов шифруются, nil отправляет их открытыми.
 func New(cfg config.Agent, pub *rsa.PublicKey, log *zap.Logger) (*Agent, error) {
 	rateLimit := max(cfg.RateLimit, 1)
 
@@ -64,7 +71,7 @@ func New(cfg config.Agent, pub *rsa.PublicKey, log *zap.Logger) (*Agent, error) 
 			log.Warn("по gRPC метрики уходят без подписи и шифрования, ключи используются только для HTTP")
 		}
 
-		grpcTr, err := newGRPCTransport(cfg.GRPCAddr, localIP(cfg.GRPCAddr, log))
+		grpcTr, err := newGRPCTransport(cfg.GRPCAddr)
 		if err != nil {
 			return nil, err
 		}
@@ -73,7 +80,7 @@ func New(cfg config.Agent, pub *rsa.PublicKey, log *zap.Logger) (*Agent, error) 
 		if pub != nil {
 			log.Info("метрики шифруются публичным ключом", zap.String("file", cfg.CryptoKey))
 		}
-		tr = newHTTPTransport(cfg.Addr, cfg.Key, pub, rateLimit, localIP(cfg.Addr, log))
+		tr = newHTTPTransport(cfg.Addr, cfg.Key, pub, rateLimit)
 	default:
 		return nil, fmt.Errorf("неизвестный протокол %q, ожидается http или grpc", cfg.Protocol)
 	}
@@ -88,15 +95,6 @@ func New(cfg config.Agent, pub *rsa.PublicKey, log *zap.Logger) (*Agent, error) 
 		log:             log,
 		retrier:         retry.New(log),
 	}, nil
-}
-
-func localIP(addr string, log *zap.Logger) string {
-	ip, err := realip.Local(addr)
-	if err != nil {
-		log.Warn("не определил IP-адрес хоста, сервер не узнает адрес агента", zap.Error(err))
-		return ""
-	}
-	return ip.String()
 }
 
 // Run собирает и отправляет метрики, пока не отменён ctx, затем за 5 сек досылает очередь, дожидается ответов на неё и отправляет последний снимок.
@@ -124,17 +122,21 @@ func (a *Agent) Run(ctx context.Context) {
 	defer timer.Stop()
 
 	// Последний снимок уходит только после ответов на прежние батчи, иначе старый батч, который сервер обработал позже,
-	// перезаписал бы свежие gauge. PollCount отклонённых батчей к этому моменту уже вернулся в счётчик и попадёт в снимок.
+	// перезаписал бы свежие gauge.
 	close(jobs)
 	pool.Wait()
 
-	// split делит снимок не больше чем на rateLimit частей с разными метриками, их можно слать параллельно
-	final := make(chan reportJob, a.rateLimit)
-	for _, j := range split(a.snapshot(), a.rateLimit) {
+	last := a.lastJobs()
+	final := make(chan reportJob, len(last))
+	for _, j := range last {
 		final <- j
 	}
 	close(final)
 	a.runWorkers(sendCtx, final)
+
+	if key, delta := a.unconfirmed(); key != "" {
+		a.log.Warn("сервер не подтвердил PollCount, он мог не дойти", zap.Int64("delta", delta))
+	}
 
 	a.transport.close()
 }
@@ -166,7 +168,6 @@ func (a *Agent) reportLoop(ctx context.Context, jobs chan<- reportJob) {
 				select {
 				case jobs <- j:
 				case <-ctx.Done():
-					a.pollCount.Add(j.delta)
 					return
 				}
 			}
@@ -258,17 +259,59 @@ func (a *Agent) pollSystem() {
 }
 
 func (a *Agent) snapshot() reportJob {
-	delta := a.pollCount.Swap(0)
+	key, delta := a.takePollCount()
 
 	a.mu.RLock()
 	batch := make([]models.Metrics, 0, len(a.gauges)+1)
-	batch = append(batch, models.Metrics{ID: "PollCount", MType: models.Counter, Delta: &delta})
+	batch = append(batch, pollCountMetric(delta))
 	for name, value := range a.gauges {
 		batch = append(batch, models.Metrics{ID: name, MType: models.Gauge, Value: &value})
 	}
 	a.mu.RUnlock()
 
-	return reportJob{batch: batch, delta: delta}
+	return reportJob{key: key, batch: batch}
+}
+
+func (a *Agent) lastJobs() []reportJob {
+	jobs := split(a.snapshot(), a.rateLimit)
+
+	// снимок мог повторить неподтверждённый PollCount, тогда накопленное после него уходит отдельным батчем
+	if rest := a.pollCount.Swap(0); rest != 0 {
+		jobs = append(jobs, reportJob{key: idempotency.NewKey(), batch: []models.Metrics{pollCountMetric(rest)}})
+	}
+
+	return jobs
+}
+
+func (a *Agent) takePollCount() (string, int64) {
+	a.pending.mu.Lock()
+	defer a.pending.mu.Unlock()
+
+	if a.pending.key == "" {
+		a.pending.key, a.pending.delta = idempotency.NewKey(), a.pollCount.Swap(0)
+	}
+
+	return a.pending.key, a.pending.delta
+}
+
+func (a *Agent) confirm(key string) {
+	a.pending.mu.Lock()
+	defer a.pending.mu.Unlock()
+
+	if key != "" && key == a.pending.key {
+		a.pending.key, a.pending.delta = "", 0
+	}
+}
+
+func (a *Agent) unconfirmed() (string, int64) {
+	a.pending.mu.Lock()
+	defer a.pending.mu.Unlock()
+
+	return a.pending.key, a.pending.delta
+}
+
+func pollCountMetric(delta int64) models.Metrics {
+	return models.Metrics{ID: "PollCount", MType: models.Counter, Delta: &delta}
 }
 
 func split(j reportJob, parts int) []reportJob {
@@ -285,17 +328,18 @@ func split(j reportJob, parts int) []reportJob {
 	for start := 0; start < len(j.batch); start += size {
 		jobs = append(jobs, reportJob{batch: j.batch[start:min(start+size, len(j.batch))]})
 	}
-	jobs[0].delta = j.delta
+	// PollCount первый в снимке, поэтому ключ нужен только первой части
+	jobs[0].key = j.key
 
 	return jobs
 }
 
 func (a *Agent) deliver(ctx context.Context, j reportJob, log *zap.Logger) {
-	err := a.retrier.Do(ctx, a.transport.retriable, func() error { return a.transport.send(ctx, j.batch) })
-	if err == nil {
+	err := a.retrier.Do(ctx, a.transport.retriable, func() error { return a.transport.send(ctx, j.key, j.batch) })
+	if err != nil {
+		log.Warn("не отправил метрики", zap.Int("count", len(j.batch)), zap.Error(err))
 		return
 	}
 
-	a.pollCount.Add(j.delta)
-	log.Warn("не отправил метрики", zap.Int("count", len(j.batch)), zap.Error(err))
+	a.confirm(j.key)
 }

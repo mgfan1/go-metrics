@@ -22,6 +22,7 @@ import (
 	"github.com/mgfan1/go-metrics/internal/crypt"
 	"github.com/mgfan1/go-metrics/internal/grpcserver"
 	"github.com/mgfan1/go-metrics/internal/handler"
+	"github.com/mgfan1/go-metrics/internal/realip"
 	"github.com/mgfan1/go-metrics/internal/server"
 	"github.com/mgfan1/go-metrics/internal/storage"
 )
@@ -139,28 +140,32 @@ func run(logger *zap.Logger) error {
 		logger.Info("аудит включён", zap.String("file", cfg.AuditFile), zap.String("url", cfg.AuditURL))
 	}
 
-	if cfg.TrustedSubnet.IsValid() {
-		logger.Info("метрики принимаются только из доверенной подсети", zap.Stringer("subnet", cfg.TrustedSubnet))
+	trust := realip.Trust{Subnet: cfg.TrustedSubnet, Proxy: cfg.TrustedProxy}
+	if trust.Subnet.IsValid() {
+		logger.Info("метрики принимаются только из доверенной подсети", zap.Stringer("subnet", trust.Subnet))
+		if trust.Proxy.IsValid() {
+			logger.Info("адрес агента от доверенного прокси берётся из X-Real-IP и x-real-ip", zap.Stringer("proxy", trust.Proxy))
+		}
+	} else if trust.Proxy.IsValid() {
+		logger.Warn("подсеть прокси задана без доверенной подсети и ни на что не влияет", zap.Stringer("proxy", trust.Proxy))
 	}
 
 	metrics := handler.New(repo, pinger, auditor, logger.With(zap.String("component", "handler")))
-	router := metrics.Router(logger.With(zap.String("component", "middleware")), cfg.Key, priv, cfg.TrustedSubnet)
+	router := metrics.Router(logger.With(zap.String("component", "middleware")), cfg.Key, priv, trust)
 	srv := server.New(cfg.Addr, router, logger.With(zap.String("component", "server")))
 
-	// если один сервер не поднялся, errgroup отменяет контекст и останавливает второй
 	servers, serversCtx := errgroup.WithContext(ctx)
 	servers.Go(func() error { return srv.Run(serversCtx) })
 
 	if cfg.GRPCAddr != "" {
 		grpcLog := logger.With(zap.String("component", "grpc"))
 		service := grpcserver.NewMetricsService(repo, auditor, grpcLog)
-		grpcSrv := grpcserver.New(cfg.GRPCAddr, service, cfg.TrustedSubnet, grpcLog)
+		grpcSrv := grpcserver.New(cfg.GRPCAddr, service, trust, grpcLog)
 		servers.Go(func() error { return grpcSrv.Run(serversCtx) })
 	}
 
 	err = servers.Wait()
 
-	// файл сохраняется и после ошибки одного из серверов: второй мог успеть принять метрики
 	if files != nil {
 		if closeErr := files.Close(); closeErr != nil {
 			return errors.Join(err, closeErr)

@@ -12,11 +12,10 @@ import (
 	pb "github.com/mgfan1/go-metrics/internal/proto"
 )
 
-// Номера полей и значения enum заданы в ТЗ, на них держится совместимость агента и сервера разных версий.
 func TestWireFormatMatchesContract(t *testing.T) {
 	req := pb.UpdateMetricsRequest_builder{Metrics: []*pb.Metric{
-		pb.Metric_builder{Id: "Alloc", Type: pb.Metric_GAUGE, Value: 1.5}.Build(),
-		pb.Metric_builder{Id: "PollCount", Type: pb.Metric_COUNTER, Delta: 3}.Build(),
+		pb.Metric_builder{Id: "Alloc", Type: pb.Metric_GAUGE, Value: proto.Float64(1.5)}.Build(),
+		pb.Metric_builder{Id: "PollCount", Type: pb.Metric_COUNTER, Delta: proto.Int64(3)}.Build(),
 	}}.Build()
 
 	got, err := proto.Marshal(req)
@@ -25,7 +24,6 @@ func TestWireFormatMatchesContract(t *testing.T) {
 	var gauge []byte
 	gauge = protowire.AppendTag(gauge, 1, protowire.BytesType)
 	gauge = protowire.AppendString(gauge, "Alloc")
-	// GAUGE равен 0, а нулевые значения proto3 не передаёт
 	gauge = protowire.AppendTag(gauge, 4, protowire.Fixed64Type)
 	gauge = protowire.AppendFixed64(gauge, math.Float64bits(1.5))
 
@@ -47,4 +45,28 @@ func TestWireFormatMatchesContract(t *testing.T) {
 	decoded := &pb.UpdateMetricsRequest{}
 	require.NoError(t, proto.Unmarshal(got, decoded))
 	assert.True(t, proto.Equal(req, decoded))
+}
+
+func TestZeroValueKeepsPresence(t *testing.T) {
+	zero, err := proto.Marshal(pb.Metric_builder{Id: "Alloc", Type: pb.Metric_GAUGE, Value: proto.Float64(0)}.Build())
+	require.NoError(t, err)
+
+	var want []byte
+	want = protowire.AppendTag(want, 1, protowire.BytesType)
+	want = protowire.AppendString(want, "Alloc")
+	want = protowire.AppendTag(want, 4, protowire.Fixed64Type)
+	want = protowire.AppendFixed64(want, math.Float64bits(0))
+	assert.Equal(t, want, zero)
+
+	got := &pb.Metric{}
+	require.NoError(t, proto.Unmarshal(zero, got))
+	assert.True(t, got.HasValue())
+	assert.Zero(t, got.GetValue())
+
+	missing, err := proto.Marshal(pb.Metric_builder{Id: "Alloc", Type: pb.Metric_GAUGE}.Build())
+	require.NoError(t, err)
+
+	got = &pb.Metric{}
+	require.NoError(t, proto.Unmarshal(missing, got))
+	assert.False(t, got.HasValue())
 }

@@ -4,7 +4,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"net/netip"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -12,6 +11,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/mgfan1/go-metrics/internal/handler/mocks"
+	"github.com/mgfan1/go-metrics/internal/realip"
 	"github.com/mgfan1/go-metrics/internal/storage"
 )
 
@@ -54,7 +54,7 @@ func TestPingRoute(t *testing.T) {
 	db.On("PingContext", mock.Anything).Return(nil)
 
 	h := New(storage.NewMemStorage(), db, nil, zap.NewNop())
-	ts := httptest.NewServer(h.Router(zap.NewNop(), "", nil, netip.Prefix{}))
+	ts := httptest.NewServer(h.Router(zap.NewNop(), "", nil, realip.Trust{}))
 	defer ts.Close()
 
 	code, body := do(t, ts, http.MethodGet, "/ping")

@@ -64,13 +64,15 @@ func (x Metric_MType) Number() protoreflect.EnumNumber {
 
 // Metric определяет единичную метрику.
 type Metric struct {
-	state            protoimpl.MessageState `protogen:"opaque.v1"`
-	xxx_hidden_Id    string                 `protobuf:"bytes,1,opt,name=id,proto3"`
-	xxx_hidden_Type  Metric_MType           `protobuf:"varint,2,opt,name=type,proto3,enum=metrics.Metric_MType"`
-	xxx_hidden_Delta int64                  `protobuf:"varint,3,opt,name=delta,proto3"`
-	xxx_hidden_Value float64                `protobuf:"fixed64,4,opt,name=value,proto3"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	state                  protoimpl.MessageState `protogen:"opaque.v1"`
+	xxx_hidden_Id          string                 `protobuf:"bytes,1,opt,name=id,proto3"`
+	xxx_hidden_Type        Metric_MType           `protobuf:"varint,2,opt,name=type,proto3,enum=metrics.Metric_MType"`
+	xxx_hidden_Delta       int64                  `protobuf:"varint,3,opt,name=delta,proto3,oneof"`
+	xxx_hidden_Value       float64                `protobuf:"fixed64,4,opt,name=value,proto3,oneof"`
+	XXX_raceDetectHookData protoimpl.RaceDetectHookData
+	XXX_presence           [1]uint32
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
 }
 
 func (x *Metric) Reset() {
@@ -136,10 +138,36 @@ func (x *Metric) SetType(v Metric_MType) {
 
 func (x *Metric) SetDelta(v int64) {
 	x.xxx_hidden_Delta = v
+	protoimpl.X.SetPresent(&(x.XXX_presence[0]), 2, 4)
 }
 
 func (x *Metric) SetValue(v float64) {
 	x.xxx_hidden_Value = v
+	protoimpl.X.SetPresent(&(x.XXX_presence[0]), 3, 4)
+}
+
+func (x *Metric) HasDelta() bool {
+	if x == nil {
+		return false
+	}
+	return protoimpl.X.Present(&(x.XXX_presence[0]), 2)
+}
+
+func (x *Metric) HasValue() bool {
+	if x == nil {
+		return false
+	}
+	return protoimpl.X.Present(&(x.XXX_presence[0]), 3)
+}
+
+func (x *Metric) ClearDelta() {
+	protoimpl.X.ClearPresent(&(x.XXX_presence[0]), 2)
+	x.xxx_hidden_Delta = 0
+}
+
+func (x *Metric) ClearValue() {
+	protoimpl.X.ClearPresent(&(x.XXX_presence[0]), 3)
+	x.xxx_hidden_Value = 0
 }
 
 type Metric_builder struct {
@@ -148,9 +176,9 @@ type Metric_builder struct {
 	Id   string
 	Type Metric_MType
 	// Поле delta для метрик-счётчиков.
-	Delta int64
+	Delta *int64
 	// Поле value для метрик-измерителей.
-	Value float64
+	Value *float64
 }
 
 func (b0 Metric_builder) Build() *Metric {
@@ -159,8 +187,14 @@ func (b0 Metric_builder) Build() *Metric {
 	_, _ = b, x
 	x.xxx_hidden_Id = b.Id
 	x.xxx_hidden_Type = b.Type
-	x.xxx_hidden_Delta = b.Delta
-	x.xxx_hidden_Value = b.Value
+	if b.Delta != nil {
+		protoimpl.X.SetPresentNonAtomic(&(x.XXX_presence[0]), 2, 4)
+		x.xxx_hidden_Delta = *b.Delta
+	}
+	if b.Value != nil {
+		protoimpl.X.SetPresentNonAtomic(&(x.XXX_presence[0]), 3, 4)
+		x.xxx_hidden_Value = *b.Value
+	}
 	return m0
 }
 
@@ -272,15 +306,17 @@ var File_metrics_proto protoreflect.FileDescriptor
 
 const file_metrics_proto_rawDesc = "" +
 	"\n" +
-	"\rmetrics.proto\x12\ametrics\"\x90\x01\n" +
+	"\rmetrics.proto\x12\ametrics\"\xae\x01\n" +
 	"\x06Metric\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12)\n" +
-	"\x04type\x18\x02 \x01(\x0e2\x15.metrics.Metric.MTypeR\x04type\x12\x14\n" +
-	"\x05delta\x18\x03 \x01(\x03R\x05delta\x12\x14\n" +
-	"\x05value\x18\x04 \x01(\x01R\x05value\"\x1f\n" +
+	"\x04type\x18\x02 \x01(\x0e2\x15.metrics.Metric.MTypeR\x04type\x12\x19\n" +
+	"\x05delta\x18\x03 \x01(\x03H\x00R\x05delta\x88\x01\x01\x12\x19\n" +
+	"\x05value\x18\x04 \x01(\x01H\x01R\x05value\x88\x01\x01\"\x1f\n" +
 	"\x05MType\x12\t\n" +
 	"\x05GAUGE\x10\x00\x12\v\n" +
-	"\aCOUNTER\x10\x01\"A\n" +
+	"\aCOUNTER\x10\x01B\b\n" +
+	"\x06_deltaB\b\n" +
+	"\x06_value\"A\n" +
 	"\x14UpdateMetricsRequest\x12)\n" +
 	"\ametrics\x18\x01 \x03(\v2\x0f.metrics.MetricR\ametrics\"\x17\n" +
 	"\x15UpdateMetricsResponse2Y\n" +
@@ -312,6 +348,7 @@ func file_metrics_proto_init() {
 	if File_metrics_proto != nil {
 		return
 	}
+	file_metrics_proto_msgTypes[0].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

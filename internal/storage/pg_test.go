@@ -9,6 +9,8 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 
@@ -53,7 +55,7 @@ func newPGStorage(t *testing.T) *PGStorage {
 	store, err := NewPGStorage(t.Context(), db, zap.NewNop())
 	require.NoError(t, err)
 
-	_, err = db.ExecContext(t.Context(), "TRUNCATE TABLE metrics")
+	_, err = db.ExecContext(t.Context(), "TRUNCATE TABLE metrics, batch_keys")
 	require.NoError(t, err)
 
 	return store
@@ -134,7 +136,8 @@ func TestPGUpdateBatchWithDuplicates(t *testing.T) {
 		counter("PollCount", 3),
 		gauge("Alloc", 42.1),
 	}
-	require.NoError(t, s.UpdateBatch(ctx, batch), "дубликаты ID в батче не должны ломать транзакцию")
+	_, err := s.UpdateBatch(ctx, "", batch)
+	require.NoError(t, err, "дубликаты ID в батче не должны ломать транзакцию")
 
 	got, err := s.Counter(ctx, "PollCount")
 	require.NoError(t, err)
@@ -167,7 +170,8 @@ func TestPGUpdateBatchEmpty(t *testing.T) {
 	ctx := t.Context()
 	s := newPGStorage(t)
 
-	require.NoError(t, s.UpdateBatch(ctx, nil))
+	_, err := s.UpdateBatch(ctx, "", nil)
+	require.NoError(t, err)
 
 	gauges, counters, err := s.Snapshot(ctx)
 	require.NoError(t, err)
@@ -183,10 +187,88 @@ func TestPGUpdateBatchRollsBackOnError(t *testing.T) {
 		gauge("Alloc", 1.5),
 		gauge(strings.Repeat("x", 300), 2.5),
 	}
-	require.Error(t, s.UpdateBatch(ctx, batch), "имя длиннее varchar(255) должно ломать батч")
+	_, err := s.UpdateBatch(ctx, "", batch)
+	require.Error(t, err, "имя длиннее varchar(255) должно ломать батч")
 
-	_, err := s.Gauge(ctx, "Alloc")
+	_, err = s.Gauge(ctx, "Alloc")
 	assert.ErrorIs(t, err, ErrNotFound, "метрика из упавшего батча не должна остаться в таблице")
+}
+
+func TestPGUpdateBatchSkipsAppliedKey(t *testing.T) {
+	ctx := t.Context()
+	s := newPGStorage(t)
+
+	batch := []models.Metrics{counter("PollCount", 5), gauge("Alloc", 1.5)}
+
+	applied, err := s.UpdateBatch(ctx, "batch-1", batch)
+	require.NoError(t, err)
+	assert.True(t, applied)
+
+	applied, err = s.UpdateBatch(ctx, "batch-1", batch)
+	require.NoError(t, err)
+	assert.False(t, applied, "батч с тем же ключом не должен примениться второй раз")
+
+	applied, err = s.UpdateBatch(ctx, "batch-2", batch)
+	require.NoError(t, err)
+	assert.True(t, applied)
+
+	got, err := s.Counter(ctx, "PollCount")
+	require.NoError(t, err)
+	assert.Equal(t, int64(10), got)
+}
+
+func TestPGUpdateBatchForgetsKeyOfFailedBatch(t *testing.T) {
+	ctx := t.Context()
+	s := newPGStorage(t)
+
+	broken := []models.Metrics{counter("PollCount", 5), gauge(strings.Repeat("x", 300), 1)}
+	_, err := s.UpdateBatch(ctx, "batch-1", broken)
+	require.Error(t, err)
+
+	applied, err := s.UpdateBatch(ctx, "batch-1", []models.Metrics{counter("PollCount", 5)})
+	require.NoError(t, err)
+	assert.True(t, applied)
+
+	got, err := s.Counter(ctx, "PollCount")
+	require.NoError(t, err)
+	assert.Equal(t, int64(5), got)
+}
+
+func TestPGUpdateBatchForgetsOldKeys(t *testing.T) {
+	ctx := t.Context()
+	s := newPGStorage(t)
+
+	_, err := s.db.ExecContext(ctx, `INSERT INTO batch_keys (key, applied_at) VALUES ('batch-old', now() - make_interval(secs => $1))`, KeyTTL.Seconds()+60)
+	require.NoError(t, err)
+
+	applied, err := s.UpdateBatch(ctx, "batch-old", []models.Metrics{counter("PollCount", 1)})
+	require.NoError(t, err)
+	assert.True(t, applied, "ключ старше KeyTTL должен забыться")
+}
+
+func TestPGUpdateBatchConcurrentSameKey(t *testing.T) {
+	ctx := t.Context()
+	s := newPGStorage(t)
+
+	const requests = 8
+	var applied atomic.Int32
+	var wg sync.WaitGroup
+	for range requests {
+		wg.Go(func() {
+			ok, err := s.UpdateBatch(ctx, "batch-1", []models.Metrics{counter("PollCount", 1)})
+			assert.NoError(t, err)
+			if ok {
+				applied.Add(1)
+			}
+		})
+	}
+	wg.Wait()
+
+	assert.Equal(t, int32(1), applied.Load())
+
+	got, err := s.Counter(ctx, "PollCount")
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), got, "из одновременных повторов с одним ключом должен примениться один")
 }
 
 func TestPGMigrationsAreIdempotent(t *testing.T) {

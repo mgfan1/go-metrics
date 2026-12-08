@@ -19,7 +19,6 @@ import (
 	"github.com/mgfan1/go-metrics/internal/hash"
 )
 
-// readAll дочитывает тело и отвечает его длиной, ошибку чтения разбирает BadBody, как в хендлерах.
 func readAll(called *bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		*called = true
@@ -91,7 +90,6 @@ func TestBadBody(t *testing.T) {
 	}
 }
 
-// Длина запросов здесь неизвестна, поэтому LimitBody их пропускает, и предел срабатывает в обёртке, которая читает тело.
 func TestBodyReadersAnswer413(t *testing.T) {
 	big := strings.Repeat("x", MaxBodySize+1)
 

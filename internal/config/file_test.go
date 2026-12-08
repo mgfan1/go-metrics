@@ -44,6 +44,7 @@ func TestServerConfigFile(t *testing.T) {
 		"audit_file": "/file/audit.log",
 		"audit_url": "http://file/audit",
 		"trusted_subnet": "10.0.0.0/8",
+		"trusted_proxy": "192.168.1.1/32",
 		"grpc_address": "file:3200"
 	}`)
 	withArgs(t, "-c", path)
@@ -61,6 +62,7 @@ func TestServerConfigFile(t *testing.T) {
 		AuditURL:      "http://file/audit",
 		CryptoKey:     "/file/private.pem",
 		TrustedSubnet: netip.MustParsePrefix("10.0.0.0/8"),
+		TrustedProxy:  netip.MustParsePrefix("192.168.1.1/32"),
 		GRPCAddr:      "file:3200",
 	}, cfg)
 }

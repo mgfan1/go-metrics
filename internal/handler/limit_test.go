@@ -14,6 +14,7 @@ import (
 
 	"github.com/mgfan1/go-metrics/internal/hash"
 	"github.com/mgfan1/go-metrics/internal/middleware"
+	"github.com/mgfan1/go-metrics/internal/realip"
 	"github.com/mgfan1/go-metrics/internal/storage"
 )
 
@@ -50,7 +51,7 @@ func TestRouterLimitsBody(t *testing.T) {
 
 			store := storage.NewMemStorage()
 			rec := httptest.NewRecorder()
-			New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), c.key, nil, netip.Prefix{}).ServeHTTP(rec, req)
+			New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), c.key, nil, realip.Trust{}).ServeHTTP(rec, req)
 
 			assert.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
 
@@ -62,10 +63,11 @@ func TestRouterLimitsBody(t *testing.T) {
 
 func TestTrustedSubnetCheckedBeforeBodyLimit(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/updates/", strings.NewReader(strings.Repeat("x", middleware.MaxBodySize+1)))
-	req.Header.Set("X-Real-IP", "192.168.1.10")
+	req.RemoteAddr = "192.168.1.10:5000"
 
+	trust := realip.Trust{Subnet: netip.MustParsePrefix("10.0.0.0/8")}
 	rec := httptest.NewRecorder()
-	New(storage.NewMemStorage(), nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil, netip.MustParsePrefix("10.0.0.0/8")).ServeHTTP(rec, req)
+	New(storage.NewMemStorage(), nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil, trust).ServeHTTP(rec, req)
 
 	assert.Equal(t, http.StatusForbidden, rec.Code, "запрос вне подсети должен получить 403 раньше проверки размера")
 }

@@ -31,8 +31,10 @@ import (
 	"github.com/mgfan1/go-metrics/internal/crypt"
 	"github.com/mgfan1/go-metrics/internal/handler"
 	"github.com/mgfan1/go-metrics/internal/hash"
+	"github.com/mgfan1/go-metrics/internal/idempotency"
 	models "github.com/mgfan1/go-metrics/internal/model"
 	"github.com/mgfan1/go-metrics/internal/realip"
+	"github.com/mgfan1/go-metrics/internal/retry"
 	"github.com/mgfan1/go-metrics/internal/storage"
 )
 
@@ -114,7 +116,7 @@ func batchOf(n int) reportJob {
 		batch = append(batch, models.Metrics{ID: "Gauge" + strconv.Itoa(i), MType: models.Gauge, Value: &value})
 	}
 
-	return reportJob{batch: batch, delta: delta}
+	return reportJob{key: "batch-key", batch: batch}
 }
 
 func unpack(t *testing.T, raw []byte) []models.Metrics {
@@ -183,13 +185,48 @@ func TestSnapshotIncludesSystemGauges(t *testing.T) {
 	}
 }
 
+func pollCountOf(t *testing.T, j reportJob) int64 {
+	t.Helper()
+
+	require.NotEmpty(t, j.batch)
+	require.Equal(t, "PollCount", j.batch[0].ID)
+	require.NotNil(t, j.batch[0].Delta)
+
+	return *j.batch[0].Delta
+}
+
 func TestSnapshotTakesPollCountOnce(t *testing.T) {
 	a := newAgent(t, "localhost:8080", "")
 	a.poll()
 	a.poll()
 
-	assert.Equal(t, int64(2), a.snapshot().delta)
-	assert.Equal(t, int64(0), a.snapshot().delta, "один и тот же PollCount ушёл дважды")
+	first := a.snapshot()
+	assert.Equal(t, int64(2), pollCountOf(t, first))
+	a.confirm(first.key)
+
+	assert.Equal(t, int64(0), pollCountOf(t, a.snapshot()), "один и тот же PollCount ушёл дважды")
+}
+
+func TestSnapshotRepeatsUnconfirmedPollCount(t *testing.T) {
+	a := newAgent(t, "localhost:8080", "")
+	a.poll()
+	a.poll()
+
+	first := a.snapshot()
+	require.NotEmpty(t, first.key)
+
+	a.poll()
+	again := a.snapshot()
+	assert.Equal(t, first.key, again.key, "неподтверждённый PollCount должен уйти с прежним ключом")
+	assert.Equal(t, int64(2), pollCountOf(t, again))
+
+	a.confirm("other-batch")
+	assert.Equal(t, first.key, a.snapshot().key, "чужой ключ не подтверждает PollCount")
+
+	a.confirm(first.key)
+	next := a.snapshot()
+	assert.NotEqual(t, first.key, next.key)
+	assert.Equal(t, int64(1), pollCountOf(t, next), "после подтверждения снимок берёт опросы, накопленные за это время")
 }
 
 func TestReport(t *testing.T) {
@@ -286,12 +323,12 @@ func TestReportWithoutKeyDoesNotSign(t *testing.T) {
 
 func TestAgentSendsSignedToRealServer(t *testing.T) {
 	store := storage.NewMemStorage()
-	srv := httptest.NewServer(handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "секрет", nil, netip.Prefix{}))
+	srv := httptest.NewServer(handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "секрет", nil, realip.Trust{}))
 	defer srv.Close()
 
 	delta := int64(3)
 	a := newAgent(t, srv.URL, "секрет")
-	require.NoError(t, a.transport.send(t.Context(), []models.Metrics{{ID: "PollCount", MType: models.Counter, Delta: &delta}}))
+	require.NoError(t, a.transport.send(t.Context(), "", []models.Metrics{{ID: "PollCount", MType: models.Counter, Delta: &delta}}))
 
 	total, err := store.Counter(t.Context(), "PollCount")
 	require.NoError(t, err, "сервер отверг подписанный запрос")
@@ -336,12 +373,12 @@ func TestReportEncryptsBody(t *testing.T) {
 func TestAgentSendsEncryptedToRealServer(t *testing.T) {
 	priv := privateKey(t)
 	store := storage.NewMemStorage()
-	srv := httptest.NewServer(handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "секрет", priv, netip.Prefix{}))
+	srv := httptest.NewServer(handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "секрет", priv, realip.Trust{}))
 	defer srv.Close()
 
 	delta := int64(5)
 	a := newEncryptingAgent(t, srv.URL, "секрет", &priv.PublicKey)
-	require.NoError(t, a.transport.send(t.Context(), []models.Metrics{{ID: "PollCount", MType: models.Counter, Delta: &delta}}))
+	require.NoError(t, a.transport.send(t.Context(), "", []models.Metrics{{ID: "PollCount", MType: models.Counter, Delta: &delta}}))
 
 	total, err := store.Counter(t.Context(), "PollCount")
 	require.NoError(t, err, "сервер не принял зашифрованный и подписанный запрос")
@@ -368,7 +405,7 @@ func TestSendMetricPayload(t *testing.T) {
 			defer srv.Close()
 
 			a := newAgent(t, srv.URL, "")
-			require.NoError(t, a.transport.send(t.Context(), []models.Metrics{c.metric}))
+			require.NoError(t, a.transport.send(t.Context(), "", []models.Metrics{c.metric}))
 
 			got := dump()
 			require.Len(t, got, 1)
@@ -402,6 +439,8 @@ func TestReportResetsPollCount(t *testing.T) {
 	if a.pollCount.Load() != 0 {
 		t.Errorf("после report pollCount = %d, хотел 0", a.pollCount.Load())
 	}
+	key, _ := a.unconfirmed()
+	assert.Empty(t, key, "сервер ответил успехом, и PollCount подтверждён")
 }
 
 func TestReportKeepsPollCountOnFailure(t *testing.T) {
@@ -415,7 +454,69 @@ func TestReportKeepsPollCountOnFailure(t *testing.T) {
 	a.poll()
 	report(t, a)
 
-	assert.Equal(t, int64(2), a.pollCount.Load(), "при ошибке отправки счётчик опросов терять нельзя")
+	key, delta := a.unconfirmed()
+	require.NotEmpty(t, key)
+	assert.Equal(t, int64(2), delta, "при ошибке отправки счётчик опросов терять нельзя")
+
+	again := a.snapshot()
+	assert.Equal(t, key, again.key, "следующий снимок должен повторить PollCount с тем же ключом")
+	assert.Equal(t, int64(2), pollCountOf(t, again))
+}
+
+func TestReportSendsKeyOnlyWithPollCount(t *testing.T) {
+	srv, dump := newCollector()
+	defer srv.Close()
+
+	a := newAgent(t, srv.URL, "")
+	a.poll()
+	j := a.snapshot()
+	parts := split(j, 2)
+	require.Len(t, parts, 2)
+
+	for _, p := range parts {
+		a.deliver(t.Context(), p, a.log)
+	}
+
+	got := dump()
+	require.Len(t, got, 2)
+	for _, c := range got {
+		batch := unpack(t, c.raw)
+		if batch[0].ID == "PollCount" {
+			assert.Equal(t, j.key, c.headers.Get(idempotency.Header))
+			continue
+		}
+		assert.Empty(t, c.headers.Get(idempotency.Header), "батчу только с gauge ключ не нужен")
+	}
+}
+
+func TestRetryAfterTimeoutDoesNotDoubleCount(t *testing.T) {
+	store := storage.NewMemStorage()
+	router := handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil, realip.Trust{})
+
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		router.ServeHTTP(w, r)
+		if requests.Add(1) == 1 {
+			time.Sleep(300 * time.Millisecond)
+		}
+	}))
+	defer srv.Close()
+
+	a := newAgent(t, srv.URL, "")
+	a.transport.(*httpTransport).client.Timeout = 100 * time.Millisecond
+	a.retrier = retry.New(zap.NewNop(), time.Millisecond, time.Millisecond)
+	a.poll()
+	a.poll()
+	report(t, a)
+
+	assert.GreaterOrEqual(t, requests.Load(), int32(2), "после таймаута агент должен был повторить батч")
+
+	got, err := store.Counter(t.Context(), "PollCount")
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), got, "повтор с тем же ключом сервер не должен применять второй раз")
+
+	key, _ := a.unconfirmed()
+	assert.Empty(t, key, "на повтор сервер ответил успехом, и PollCount подтверждён")
 }
 
 func TestRetriableSend(t *testing.T) {
@@ -444,14 +545,14 @@ func TestSendReturnsErrorOnBadStatus(t *testing.T) {
 	value := 1.0
 	a := newAgent(t, srv.URL, "")
 
-	err := a.transport.send(t.Context(), []models.Metrics{{ID: "Alloc", MType: models.Gauge, Value: &value}})
+	err := a.transport.send(t.Context(), "", []models.Metrics{{ID: "Alloc", MType: models.Gauge, Value: &value}})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "500")
 }
 
 func TestAgentSendsToRealServer(t *testing.T) {
 	store := storage.NewMemStorage()
-	srv := httptest.NewServer(handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil, netip.Prefix{}))
+	srv := httptest.NewServer(handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil, realip.Trust{}))
 	defer srv.Close()
 
 	a := newAgent(t, srv.URL, "")
@@ -475,7 +576,7 @@ func TestSendSetsRealIP(t *testing.T) {
 
 	value := 1.5
 	a := newAgent(t, srv.URL, "")
-	require.NoError(t, a.transport.send(t.Context(), []models.Metrics{{ID: "Alloc", MType: models.Gauge, Value: &value}}))
+	require.NoError(t, a.transport.send(t.Context(), "", []models.Metrics{{ID: "Alloc", MType: models.Gauge, Value: &value}}))
 
 	got := requests()
 	require.Len(t, got, 1)
@@ -495,11 +596,11 @@ func TestAgentAndTrustedSubnet(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			store := storage.NewMemStorage()
-			srv := httptest.NewServer(handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil, c.subnet))
+			srv := httptest.NewServer(handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil, realip.Trust{Subnet: c.subnet}))
 			defer srv.Close()
 
 			value := 2.5
-			err := newAgent(t, srv.URL, "").transport.send(t.Context(), []models.Metrics{{ID: "Alloc", MType: models.Gauge, Value: &value}})
+			err := newAgent(t, srv.URL, "").transport.send(t.Context(), "", []models.Metrics{{ID: "Alloc", MType: models.Gauge, Value: &value}})
 
 			_, readErr := store.Gauge(t.Context(), "Alloc")
 			if c.allowed {
@@ -510,6 +611,84 @@ func TestAgentAndTrustedSubnet(t *testing.T) {
 			assert.ErrorContains(t, err, "403")
 			assert.ErrorIs(t, readErr, storage.ErrNotFound)
 		})
+	}
+}
+
+func TestSendRealIPMatchesConnection(t *testing.T) {
+	requireDualStackLocalhost(t)
+
+	cases := []struct {
+		name    string
+		network string
+		listen  string
+		want    netip.Addr
+	}{
+		{"сервер только на IPv6", "tcp6", "[::1]:0", netip.IPv6Loopback()},
+		{"сервер только на IPv4", "tcp4", "127.0.0.1:0", netip.MustParseAddr("127.0.0.1")},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			lis, err := net.Listen(c.network, c.listen)
+			if err != nil {
+				t.Skipf("не слушается %s: %v", c.listen, err)
+			}
+
+			loopback := netip.PrefixFrom(c.want, c.want.BitLen())
+			store := storage.NewMemStorage()
+			router := handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil, realip.Trust{Subnet: loopback, Proxy: loopback})
+
+			var mu sync.Mutex
+			var header, remote string
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				header, remote = r.Header.Get(realip.Header), r.RemoteAddr
+				mu.Unlock()
+				router.ServeHTTP(w, r)
+			}))
+			require.NoError(t, srv.Listener.Close())
+			srv.Listener = lis
+			srv.Start()
+			defer srv.Close()
+
+			_, port, err := net.SplitHostPort(lis.Addr().String())
+			require.NoError(t, err)
+
+			value := 1.5
+			a := newAgent(t, net.JoinHostPort("localhost", port), "")
+			require.NoError(t, a.transport.send(t.Context(), "", []models.Metrics{{ID: "Alloc", MType: models.Gauge, Value: &value}}))
+
+			_, err = store.Gauge(t.Context(), "Alloc")
+			require.NoError(t, err, "сервер должен был принять метрику")
+
+			mu.Lock()
+			defer mu.Unlock()
+			peer, err := netip.ParseAddrPort(remote)
+			require.NoError(t, err)
+			assert.Equal(t, c.want, peer.Addr())
+			assert.Equal(t, c.want.String(), header)
+		})
+	}
+}
+
+func requireDualStackLocalhost(t *testing.T) {
+	t.Helper()
+
+	addrs, err := net.DefaultResolver.LookupNetIP(t.Context(), "ip", "localhost")
+	if err != nil {
+		t.Skipf("localhost не разрешается: %v", err)
+	}
+
+	var v4, v6 bool
+	for _, a := range addrs {
+		if a.Unmap().Is4() {
+			v4 = true
+		} else {
+			v6 = true
+		}
+	}
+	if !v4 || !v6 {
+		t.Skipf("localhost разрешается в %v, а нужны адреса обоих семейств", addrs)
 	}
 }
 
@@ -545,7 +724,6 @@ func TestWorkersRespectRateLimit(t *testing.T) {
 	}, nil, zap.NewNop())
 	require.NoError(t, err)
 
-	// без снятого лимита транспорта параллелизм режет он, а не пул воркеров
 	httpClientTransport(t, a).MaxConnsPerHost = 0
 
 	jobs := make(chan reportJob, 9)
@@ -582,24 +760,25 @@ func TestSplitFeedsEveryWorker(t *testing.T) {
 
 	require.Len(t, parts, 4, "батч не разошёлся по воркерам")
 
-	var total, counters int
-	var delta int64
+	var total, counters, keys int
 
 	for _, p := range parts {
 		total += len(p.batch)
-		delta += p.delta
+		if p.key != "" {
+			keys++
+		}
 
 		for _, m := range p.batch {
 			if m.MType == models.Counter {
 				counters++
-				assert.Equal(t, src.delta, p.delta, "дельта не у той части, что несёт PollCount")
+				assert.Equal(t, src.key, p.key, "ключ не у той части, что несёт PollCount")
 			}
 		}
 	}
 
 	assert.Equal(t, len(src.batch), total, "метрики потерялись при нарезке")
 	assert.Equal(t, 1, counters, "PollCount попал больше чем в одну часть")
-	assert.Equal(t, src.delta, delta, "дельта задвоилась или потерялась")
+	assert.Equal(t, 1, keys, "ключ нужен только части с PollCount")
 }
 
 func TestSnapshotStartsWithPollCount(t *testing.T) {
@@ -611,7 +790,7 @@ func TestSnapshotStartsWithPollCount(t *testing.T) {
 	require.NotEmpty(t, batch)
 
 	first := batch[0]
-	assert.Equal(t, "PollCount", first.ID, "split отдаёт дельту первой части, PollCount обязан идти первым")
+	assert.Equal(t, "PollCount", first.ID, "split отдаёт ключ первой части, PollCount обязан идти первым")
 	assert.Equal(t, models.Counter, first.MType)
 }
 
@@ -621,7 +800,7 @@ func TestSplitKeepsOneJobForOneWorker(t *testing.T) {
 
 	require.Len(t, parts, 1)
 	assert.Len(t, parts[0].batch, len(src.batch))
-	assert.Equal(t, src.delta, parts[0].delta)
+	assert.Equal(t, src.key, parts[0].key)
 }
 
 func TestSplitDoesNotCutBatchTooFine(t *testing.T) {
@@ -704,7 +883,10 @@ func TestReportLoopWaitsForQueueAndKeepsPollCount(t *testing.T) {
 		t.Fatal("reportLoop не вышел по отмене контекста")
 	}
 
-	assert.Equal(t, int64(1), a.pollCount.Load(), "дельта не дождавшейся очереди части потерялась")
+	key, delta := a.unconfirmed()
+	assert.NotEmpty(t, key)
+	assert.Equal(t, int64(1), delta, "PollCount не дождавшейся очереди части должен остаться неподтверждённым")
+	assert.Equal(t, key, a.snapshot().key, "последний снимок повторит его с прежним ключом")
 }
 
 func TestRunStopsOnCancel(t *testing.T) {
@@ -747,7 +929,7 @@ func TestRunDeliversInFlightBatchOnStop(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			store := storage.NewMemStorage()
-			router := handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil, netip.Prefix{})
+			router := handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil, realip.Trust{})
 
 			var requests atomic.Int32
 			release := make(chan struct{})
@@ -795,6 +977,8 @@ func TestRunDeliversInFlightBatchOnStop(t *testing.T) {
 			}
 
 			assert.Zero(t, a.pollCount.Load(), "часть опросов не дошла до сервера")
+			key, _ := a.unconfirmed()
+			assert.Empty(t, key, "отклонённый PollCount должен был уйти в последнем снимке")
 
 			total, err := store.Counter(t.Context(), "PollCount")
 			require.NoError(t, err)
@@ -803,9 +987,30 @@ func TestRunDeliversInFlightBatchOnStop(t *testing.T) {
 	}
 }
 
+func TestLastJobsRepeatUnconfirmedAndSendRest(t *testing.T) {
+	a := newAgent(t, "localhost:8080", "")
+	a.poll()
+	unconfirmed := a.snapshot()
+	a.poll()
+	a.poll()
+
+	jobs := a.lastJobs()
+	require.Len(t, jobs, 2)
+
+	assert.Equal(t, unconfirmed.key, jobs[0].key, "неподтверждённый PollCount уходит с прежним ключом")
+	assert.Equal(t, int64(1), pollCountOf(t, jobs[0]))
+
+	rest := jobs[1]
+	require.Len(t, rest.batch, 1)
+	assert.NotEmpty(t, rest.key)
+	assert.NotEqual(t, unconfirmed.key, rest.key)
+	assert.Equal(t, int64(2), pollCountOf(t, rest), "опросы после неподтверждённого PollCount не должны потеряться")
+	assert.Zero(t, a.pollCount.Load())
+}
+
 func TestRunSendsLastSnapshotOnStop(t *testing.T) {
 	store := storage.NewMemStorage()
-	srv := httptest.NewServer(handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil, netip.Prefix{}))
+	srv := httptest.NewServer(handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil, realip.Trust{}))
 	defer srv.Close()
 
 	a := newAgent(t, srv.URL, "")
@@ -837,7 +1042,6 @@ func TestRunSendsLastSnapshotOnStop(t *testing.T) {
 	assert.NoError(t, err)
 }
 
-// gaugeIn достаёт значение gauge из сжатого батча. Её вызывает хендлер тестового сервера, поэтому она не валит тест, а сообщает, что метрики нет.
 func gaugeIn(raw []byte, name string) (float64, bool) {
 	zr, err := gzip.NewReader(bytes.NewReader(raw))
 	if err != nil {
@@ -857,11 +1061,9 @@ func gaugeIn(raw []byte, name string) (float64, bool) {
 	return 0, false
 }
 
-// Сервер держит первый батч со старым значением Marker, пока не запишет свежее, и только потом записывает старое, то есть отвечает в обратном порядке.
-// Если последний снимок уходит, не дождавшись ответа на старый батч, на сервере остаётся старое значение.
 func TestRunLastSnapshotWinsOverSlowBatch(t *testing.T) {
 	store := storage.NewMemStorage()
-	router := handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil, netip.Prefix{})
+	router := handler.New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil, realip.Trust{})
 
 	var holding atomic.Bool
 	slowArrived := make(chan struct{})
@@ -889,7 +1091,6 @@ func TestRunLastSnapshotWinsOverSlowBatch(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// два воркера, чтобы последний снимок мог уйти параллельно со старым батчем
 	a, err := New(config.Agent{
 		Addr:           strings.TrimPrefix(srv.URL, "http://"),
 		ReportInterval: time.Second,
@@ -949,5 +1150,7 @@ func TestRunGivesUpAfterShutdownTimeout(t *testing.T) {
 	a.Run(ctx)
 
 	assert.Less(t, time.Since(start), 2*time.Second, "зависший сервер держит агента дольше срока остановки")
-	assert.Positive(t, a.pollCount.Load(), "неотправленные опросы должны вернуться в счётчик")
+	key, delta := a.unconfirmed()
+	assert.NotEmpty(t, key)
+	assert.Positive(t, delta, "неотправленные опросы должны остаться неподтверждёнными, а не пропасть")
 }

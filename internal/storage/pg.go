@@ -169,10 +169,18 @@ func collapseBatch(metrics []models.Metrics) []models.Metrics {
 	return collapsed
 }
 
-// UpdateBatch применяет батч метрик в одной транзакции.
-func (s *PGStorage) UpdateBatch(ctx context.Context, metrics []models.Metrics) error {
+// UpdateBatch применяет батч метрик и записывает его ключ в одной транзакции.
+func (s *PGStorage) UpdateBatch(ctx context.Context, key string, metrics []models.Metrics) (bool, error) {
 	batch := collapseBatch(metrics)
-	return s.retry(ctx, func() error { return s.updateBatch(ctx, batch) })
+
+	var applied bool
+	err := s.retry(ctx, func() error {
+		var err error
+		applied, err = s.updateBatch(ctx, key, batch)
+		return err
+	})
+
+	return applied, err
 }
 
 func upsertBatch(mtype, column, update string, args []any) string {
@@ -191,7 +199,7 @@ func upsertBatch(mtype, column, update string, args []any) string {
 	return b.String()
 }
 
-func (s *PGStorage) updateBatch(ctx context.Context, batch []models.Metrics) error {
+func (s *PGStorage) updateBatch(ctx context.Context, key string, batch []models.Metrics) (bool, error) {
 	gauges := make([]any, 0, len(batch)*2)
 	counters := make([]any, 0, len(batch)*2)
 
@@ -205,30 +213,59 @@ func (s *PGStorage) updateBatch(ctx context.Context, batch []models.Metrics) err
 	}
 
 	if len(gauges) == 0 && len(counters) == 0 {
-		return nil
+		return true, nil
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("не начал транзакцию: %w", err)
+		return false, fmt.Errorf("не начал транзакцию: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	if key != "" {
+		fresh, err := rememberKey(ctx, tx, key)
+		if err != nil || !fresh {
+			return false, err
+		}
+	}
 
 	if len(gauges) > 0 {
 		query := upsertBatch(models.Gauge, "value", "value = EXCLUDED.value", gauges)
 		if _, err := tx.ExecContext(ctx, query, gauges...); err != nil {
-			return err
+			return false, err
 		}
 	}
 
 	if len(counters) > 0 {
 		query := upsertBatch(models.Counter, "delta", "delta = metrics.delta + EXCLUDED.delta", counters)
 		if _, err := tx.ExecContext(ctx, query, counters...); err != nil {
-			return err
+			return false, err
 		}
 	}
 
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+
+	return true, nil
+}
+
+func rememberKey(ctx context.Context, tx *sql.Tx, key string) (bool, error) {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM batch_keys WHERE applied_at < now() - make_interval(secs => $1)`, KeyTTL.Seconds()); err != nil {
+		return false, err
+	}
+
+	res, err := tx.ExecContext(ctx, `INSERT INTO batch_keys (key) VALUES ($1) ON CONFLICT (key) DO NOTHING`, key)
+	if err != nil {
+		return false, err
+	}
+
+	inserted, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+
+	return inserted == 1, nil
 }
 
 // Gauge возвращает значение gauge или ErrNotFound.

@@ -163,7 +163,6 @@ func TestSyncRepositorySavesOnWrite(t *testing.T) {
 }
 
 func TestRunPeriodicSavesUntilCancel(t *testing.T) {
-	// в пузыре synctest часы поддельные: минута проходит, как только все горутины встали на ожидание
 	synctest.Test(t, func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "metrics.json")
 
@@ -206,7 +205,7 @@ func TestSyncRepositorySavesBatch(t *testing.T) {
 
 	repo := newFileStore(t, NewMemStorage(), path, false).SyncRepository()
 	batch := []models.Metrics{counter("PollCount", 5), gauge("Alloc", 1.5), counter("PollCount", 3)}
-	if err := repo.UpdateBatch(ctx, batch); err != nil {
+	if _, err := repo.UpdateBatch(ctx, "", batch); err != nil {
 		t.Fatalf("UpdateBatch: %v", err)
 	}
 

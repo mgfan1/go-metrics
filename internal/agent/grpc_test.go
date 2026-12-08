@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,13 +16,16 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 
 	"github.com/mgfan1/go-metrics/internal/config"
 	"github.com/mgfan1/go-metrics/internal/grpcserver"
+	"github.com/mgfan1/go-metrics/internal/idempotency"
 	models "github.com/mgfan1/go-metrics/internal/model"
 	pb "github.com/mgfan1/go-metrics/internal/proto"
 	"github.com/mgfan1/go-metrics/internal/realip"
+	"github.com/mgfan1/go-metrics/internal/retry"
 	"github.com/mgfan1/go-metrics/internal/storage"
 )
 
@@ -31,6 +35,8 @@ type fakeMetrics struct {
 	mu       sync.Mutex
 	requests []*pb.UpdateMetricsRequest
 	ips      []string
+	keys     []string
+	peers    []string
 }
 
 func (f *fakeMetrics) UpdateMetrics(ctx context.Context, req *pb.UpdateMetricsRequest) (*pb.UpdateMetricsResponse, error) {
@@ -40,6 +46,10 @@ func (f *fakeMetrics) UpdateMetrics(ctx context.Context, req *pb.UpdateMetricsRe
 	defer f.mu.Unlock()
 	f.requests = append(f.requests, req)
 	f.ips = append(f.ips, md.Get(realip.MetadataKey)...)
+	f.keys = append(f.keys, md.Get(idempotency.MetadataKey)...)
+	if p, ok := peer.FromContext(ctx); ok {
+		f.peers = append(f.peers, p.Addr.String())
+	}
 
 	return &pb.UpdateMetricsResponse{}, nil
 }
@@ -49,6 +59,12 @@ func startGRPC(t *testing.T, service pb.MetricsServer, opts ...grpc.ServerOption
 
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
+
+	return serveGRPC(t, lis, service, opts...)
+}
+
+func serveGRPC(t *testing.T, lis net.Listener, service pb.MetricsServer, opts ...grpc.ServerOption) string {
+	t.Helper()
 
 	srv := grpc.NewServer(opts...)
 	pb.RegisterMetricsServer(srv, service)
@@ -80,7 +96,7 @@ func TestGRPCTransportSendsBatch(t *testing.T) {
 	a := newGRPCAgent(t, startGRPC(t, fake))
 
 	value, delta := 1.5, int64(3)
-	require.NoError(t, a.transport.send(t.Context(), []models.Metrics{
+	require.NoError(t, a.transport.send(t.Context(), "", []models.Metrics{
 		{ID: "Alloc", MType: models.Gauge, Value: &value},
 		{ID: "PollCount", MType: models.Counter, Delta: &delta},
 	}))
@@ -108,7 +124,7 @@ func TestGRPCTransportRejectsUnknownType(t *testing.T) {
 	a := newGRPCAgent(t, startGRPC(t, fake))
 
 	value := 1.0
-	err := a.transport.send(t.Context(), []models.Metrics{{ID: "Latency", MType: "histogram", Value: &value}})
+	err := a.transport.send(t.Context(), "", []models.Metrics{{ID: "Latency", MType: "histogram", Value: &value}})
 	require.Error(t, err)
 
 	fake.mu.Lock()
@@ -155,11 +171,11 @@ func TestAgentSendsToRealGRPCServer(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			store := storage.NewMemStorage()
 			addr := startGRPC(t, grpcserver.NewMetricsService(store, nil, zap.NewNop()),
-				grpc.ChainUnaryInterceptor(grpcserver.TrustedSubnet(c.subnet, zap.NewNop())))
+				grpc.ChainUnaryInterceptor(grpcserver.TrustedSubnet(realip.Trust{Subnet: c.subnet}, zap.NewNop())))
 			a := newGRPCAgent(t, addr)
 
 			delta := int64(4)
-			err := a.transport.send(t.Context(), []models.Metrics{{ID: "PollCount", MType: models.Counter, Delta: &delta}})
+			err := a.transport.send(t.Context(), "", []models.Metrics{{ID: "PollCount", MType: models.Counter, Delta: &delta}})
 			assert.Equal(t, c.want, status.Code(err))
 
 			total, readErr := store.Counter(t.Context(), "PollCount")
@@ -171,4 +187,103 @@ func TestAgentSendsToRealGRPCServer(t *testing.T) {
 			assert.ErrorIs(t, readErr, storage.ErrNotFound)
 		})
 	}
+}
+
+func TestGRPCTransportSendsZeroWithPresence(t *testing.T) {
+	fake := &fakeMetrics{}
+	a := newGRPCAgent(t, startGRPC(t, fake))
+
+	value, delta := 0.0, int64(0)
+	require.NoError(t, a.transport.send(t.Context(), "", []models.Metrics{
+		{ID: "Alloc", MType: models.Gauge, Value: &value},
+		{ID: "PollCount", MType: models.Counter, Delta: &delta},
+	}))
+
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+
+	require.Len(t, fake.requests, 1)
+	got := fake.requests[0].GetMetrics()
+	require.Len(t, got, 2)
+
+	assert.True(t, got[0].HasValue(), "нулевой gauge пришёл без значения")
+	assert.Zero(t, got[0].GetValue())
+	assert.True(t, got[1].HasDelta(), "нулевой counter пришёл без значения")
+	assert.Zero(t, got[1].GetDelta())
+}
+
+func TestGRPCTransportSendsKey(t *testing.T) {
+	fake := &fakeMetrics{}
+	a := newGRPCAgent(t, startGRPC(t, fake))
+
+	delta := int64(1)
+	batch := []models.Metrics{{ID: "PollCount", MType: models.Counter, Delta: &delta}}
+	require.NoError(t, a.transport.send(t.Context(), "batch-1", batch))
+	require.NoError(t, a.transport.send(t.Context(), "", batch))
+
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	assert.Equal(t, []string{"batch-1"}, fake.keys, "ключ уходит только с батчем, у которого он есть")
+}
+
+type slowService struct {
+	pb.MetricsServer
+
+	calls atomic.Int32
+	delay time.Duration
+}
+
+func (s *slowService) UpdateMetrics(ctx context.Context, req *pb.UpdateMetricsRequest) (*pb.UpdateMetricsResponse, error) {
+	resp, err := s.MetricsServer.UpdateMetrics(ctx, req)
+	if s.calls.Add(1) == 1 {
+		time.Sleep(s.delay)
+	}
+	return resp, err
+}
+
+func TestGRPCRetryAfterDeadlineDoesNotDoubleCount(t *testing.T) {
+	store := storage.NewMemStorage()
+	slow := &slowService{MetricsServer: grpcserver.NewMetricsService(store, nil, zap.NewNop()), delay: 300 * time.Millisecond}
+
+	a := newGRPCAgent(t, startGRPC(t, slow))
+	a.transport.(*grpcTransport).timeout = 100 * time.Millisecond
+	a.retrier = retry.New(zap.NewNop(), time.Millisecond, time.Millisecond)
+	a.poll()
+	a.poll()
+	a.deliver(t.Context(), a.snapshot(), a.log)
+
+	assert.GreaterOrEqual(t, slow.calls.Load(), int32(2), "после DeadlineExceeded агент должен был повторить вызов")
+
+	got, err := store.Counter(t.Context(), "PollCount")
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), got, "повтор с тем же ключом сервер не должен применять второй раз")
+
+	key, _ := a.unconfirmed()
+	assert.Empty(t, key)
+}
+
+func TestGRPCRealIPMatchesConnection(t *testing.T) {
+	requireDualStackLocalhost(t)
+
+	lis, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("не слушается [::1]: %v", err)
+	}
+
+	fake := &fakeMetrics{}
+	_, port, err := net.SplitHostPort(serveGRPC(t, lis, fake))
+	require.NoError(t, err)
+
+	a := newGRPCAgent(t, net.JoinHostPort("localhost", port))
+	delta := int64(1)
+	require.NoError(t, a.transport.send(t.Context(), "", []models.Metrics{{ID: "PollCount", MType: models.Counter, Delta: &delta}}))
+
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+
+	require.Len(t, fake.peers, 1)
+	peerAddr, err := netip.ParseAddrPort(fake.peers[0])
+	require.NoError(t, err)
+	assert.Equal(t, netip.IPv6Loopback(), peerAddr.Addr())
+	assert.Equal(t, []string{"::1"}, fake.ips)
 }

@@ -2,13 +2,11 @@ package grpcserver
 
 import (
 	"context"
-	"net/netip"
 	"time"
 
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/mgfan1/go-metrics/internal/realip"
@@ -32,7 +30,6 @@ func Logging(log *zap.Logger) grpc.UnaryServerInterceptor {
 }
 
 // Recovery возвращает перехватчик, который превращает панику обработчика в ошибку с кодом Internal.
-// grpc-go паники не перехватывает, и без него паника в одном вызове остановила бы весь процесс вместе с HTTP-сервером.
 func Recovery(log *zap.Logger) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
 		defer func() {
@@ -46,20 +43,23 @@ func Recovery(log *zap.Logger) grpc.UnaryServerInterceptor {
 	}
 }
 
-// TrustedSubnet возвращает перехватчик, который пропускает вызовы с IP из метаданных x-real-ip внутри subnet, остальные отклоняет кодом PermissionDenied, нулевой subnet проверку отключает.
-func TrustedSubnet(subnet netip.Prefix, log *zap.Logger) grpc.UnaryServerInterceptor {
+// TrustedSubnet возвращает перехватчик, который пропускает вызовы агентов из подсети trust.Subnet, остальные отклоняет кодом PermissionDenied.
+func TrustedSubnet(trust realip.Trust, log *zap.Logger) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-		if !subnet.IsValid() {
+		if !trust.Subnet.IsValid() {
 			return handler(ctx, req)
 		}
 
-		var ip string
-		if values := metadata.ValueFromIncomingContext(ctx, realip.MetadataKey); len(values) > 0 {
-			ip = values[0]
-		}
+		remote, forwarded := peerAddr(ctx), incoming(ctx, realip.MetadataKey)
 
-		if !realip.Allowed(subnet, ip) {
-			log.Warn("вызов не из доверенной подсети", zap.String("ip", ip), zap.String("method", info.FullMethod))
+		agent, err := trust.Agent(remote, forwarded)
+		if err != nil || !trust.Subnet.Contains(agent) {
+			log.Warn("вызов не из доверенной подсети",
+				zap.String("remote", remote),
+				zap.String("x_real_ip", forwarded),
+				zap.String("method", info.FullMethod),
+				zap.Error(err),
+			)
 			return nil, status.Error(codes.PermissionDenied, "агент не из доверенной подсети")
 		}
 

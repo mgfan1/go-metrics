@@ -2,16 +2,16 @@ package handler
 
 import (
 	"crypto/rsa"
-	"net/netip"
 
 	"github.com/go-chi/chi/v5"
 	"go.uber.org/zap"
 
 	"github.com/mgfan1/go-metrics/internal/middleware"
+	"github.com/mgfan1/go-metrics/internal/realip"
 )
 
-// Router собирает маршруты API с логированием, ограничением размера тела, расшифровкой, gzip и подписью, пустой key отключает подпись, nil priv отключает расшифровку, нулевой subnet снимает ограничение приёма метрик по подсети.
-func (h *MetricsHandler) Router(log *zap.Logger, key string, priv *rsa.PrivateKey, subnet netip.Prefix) chi.Router {
+// Router собирает маршруты API с логированием, ограничением размера тела, расшифровкой, gzip и подписью, пустой key отключает подпись, nil priv отключает расшифровку, нулевая trust.Subnet отключает проверку подсети.
+func (h *MetricsHandler) Router(log *zap.Logger, key string, priv *rsa.PrivateKey, trust realip.Trust) chi.Router {
 	r := chi.NewRouter()
 	r.Use(middleware.Logging(log))
 
@@ -29,9 +29,8 @@ func (h *MetricsHandler) Router(log *zap.Logger, key string, priv *rsa.PrivateKe
 		})
 	})
 
-	// подсеть проверяется раньше чтения тела, расшифровки и подписи: запрос извне получает 403, и сервер не тратит на него RSA и HMAC
 	r.Group(func(r chi.Router) {
-		r.Use(middleware.TrustedSubnet(subnet, log))
+		r.Use(middleware.TrustedSubnet(trust, log))
 		r.Use(body...)
 
 		r.Route("/update", func(r chi.Router) {

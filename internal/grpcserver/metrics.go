@@ -8,10 +8,12 @@ import (
 
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 
 	"github.com/mgfan1/go-metrics/internal/audit"
+	"github.com/mgfan1/go-metrics/internal/idempotency"
 	models "github.com/mgfan1/go-metrics/internal/model"
 	pb "github.com/mgfan1/go-metrics/internal/proto"
 	"github.com/mgfan1/go-metrics/internal/storage"
@@ -39,6 +41,11 @@ func NewMetricsService(store storage.Repository, auditor Auditor, log *zap.Logge
 
 // UpdateMetrics сохраняет батч метрик целиком, при ошибке в любой метрике батч не применяется.
 func (s *MetricsService) UpdateMetrics(ctx context.Context, req *pb.UpdateMetricsRequest) (*pb.UpdateMetricsResponse, error) {
+	key := incoming(ctx, idempotency.MetadataKey)
+	if len(key) > idempotency.MaxLen {
+		return nil, status.Errorf(codes.InvalidArgument, "ключ батча длиннее %d символов", idempotency.MaxLen)
+	}
+
 	metrics := make([]models.Metrics, 0, len(req.GetMetrics()))
 	for _, m := range req.GetMetrics() {
 		metric := toModel(m)
@@ -48,8 +55,8 @@ func (s *MetricsService) UpdateMetrics(ctx context.Context, req *pb.UpdateMetric
 		metrics = append(metrics, metric)
 	}
 
-	if err := s.store.UpdateBatch(ctx, metrics); err != nil {
-		// отмену и истёкший срок клиент должен увидеть как есть, а не как сбой сервера
+	applied, err := s.store.UpdateBatch(ctx, key, metrics)
+	if err != nil {
 		if ctx.Err() != nil {
 			return nil, status.FromContextError(ctx.Err()).Err()
 		}
@@ -57,22 +64,31 @@ func (s *MetricsService) UpdateMetrics(ctx context.Context, req *pb.UpdateMetric
 		return nil, status.Error(codes.Internal, "не удалось сохранить метрики")
 	}
 
-	s.audit(ctx, metrics)
+	if applied {
+		s.audit(ctx, metrics)
+	} else {
+		s.log.Info("батч с этим ключом уже применён, повтор пропущен", zap.String("key", key))
+	}
 
 	return &pb.UpdateMetricsResponse{}, nil
 }
 
-// toModel переводит метрику gRPC в модель сервера. Для типа вне enum MType остаётся пустым, и такую метрику отклонит проверка.
 func toModel(m *pb.Metric) models.Metrics {
 	metric := models.Metrics{ID: m.GetId()}
 
 	switch m.GetType() {
 	case pb.Metric_GAUGE:
-		value := m.GetValue()
-		metric.MType, metric.Value = models.Gauge, &value
+		metric.MType = models.Gauge
+		if m.HasValue() {
+			value := m.GetValue()
+			metric.Value = &value
+		}
 	case pb.Metric_COUNTER:
-		delta := m.GetDelta()
-		metric.MType, metric.Delta = models.Counter, &delta
+		metric.MType = models.Counter
+		if m.HasDelta() {
+			delta := m.GetDelta()
+			metric.Delta = &delta
+		}
 	}
 
 	return metric
@@ -96,14 +112,26 @@ func (s *MetricsService) audit(ctx context.Context, metrics []models.Metrics) {
 }
 
 func peerIP(ctx context.Context) string {
+	addr := peerAddr(ctx)
+
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	return host
+}
+
+func peerAddr(ctx context.Context) string {
 	p, ok := peer.FromContext(ctx)
 	if !ok || p.Addr == nil {
 		return ""
 	}
+	return p.Addr.String()
+}
 
-	host, _, err := net.SplitHostPort(p.Addr.String())
-	if err != nil {
-		return p.Addr.String()
+func incoming(ctx context.Context, name string) string {
+	if values := metadata.ValueFromIncomingContext(ctx, name); len(values) > 0 {
+		return values[0]
 	}
-	return host
+	return ""
 }

@@ -48,7 +48,6 @@ func run(logger *zap.Logger) error {
 		return err
 	}
 
-	// по gRPC метрики не шифруются, поэтому ключ читается только для HTTP
 	var pub *rsa.PublicKey
 	if cfg.CryptoKey != "" && cfg.Protocol == config.ProtocolHTTP {
 		pub, err = crypt.LoadPublicKey(cfg.CryptoKey)

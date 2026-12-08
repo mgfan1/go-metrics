@@ -28,7 +28,7 @@ func BenchmarkSend(b *testing.B) {
 	ctx := b.Context()
 
 	for b.Loop() {
-		if err := a.transport.send(ctx, batch); err != nil {
+		if err := a.transport.send(ctx, "", batch); err != nil {
 			b.Fatal(err)
 		}
 	}

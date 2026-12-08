@@ -10,38 +10,45 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"time"
 
 	"github.com/mgfan1/go-metrics/internal/compress"
 	"github.com/mgfan1/go-metrics/internal/crypt"
 	"github.com/mgfan1/go-metrics/internal/hash"
+	"github.com/mgfan1/go-metrics/internal/idempotency"
 	models "github.com/mgfan1/go-metrics/internal/model"
 	"github.com/mgfan1/go-metrics/internal/realip"
 )
 
 type httpTransport struct {
+	addr    string
 	baseURL string
 	client  *http.Client
+	dialer  *realip.Dialer
 	signKey string
 	pubKey  *rsa.PublicKey
-	realIP  string
 }
 
-func newHTTPTransport(addr, signKey string, pub *rsa.PublicKey, rateLimit int, realIP string) *httpTransport {
+func newHTTPTransport(addr, signKey string, pub *rsa.PublicKey, rateLimit int) *httpTransport {
+	dialer := &realip.Dialer{Dialer: net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}}
+
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = dialer.DialContext
 	transport.MaxIdleConns = rateLimit
 	transport.MaxIdleConnsPerHost = rateLimit
 	transport.MaxConnsPerHost = rateLimit
 
 	return &httpTransport{
+		addr:    addr,
 		baseURL: "http://" + addr,
 		client:  &http.Client{Timeout: requestTimeout, Transport: transport},
+		dialer:  dialer,
 		signKey: signKey,
 		pubKey:  pub,
-		realIP:  realIP,
 	}
 }
 
-func (t *httpTransport) send(ctx context.Context, batch []models.Metrics) error {
+func (t *httpTransport) send(ctx context.Context, key string, batch []models.Metrics) error {
 	body, err := json.Marshal(batch)
 	if err != nil {
 		return err
@@ -73,9 +80,15 @@ func (t *httpTransport) send(ctx context.Context, batch []models.Metrics) error 
 	if sealedKey != "" {
 		req.Header.Set(crypt.Header, sealedKey)
 	}
-	if t.realIP != "" {
-		req.Header.Set(realip.Header, t.realIP)
+	if key != "" {
+		req.Header.Set(idempotency.Header, key)
 	}
+
+	ip, err := t.dialer.Local(ctx, t.addr)
+	if err != nil {
+		return err
+	}
+	req.Header.Set(realip.Header, ip.String())
 
 	resp, err := t.client.Do(req)
 	if err != nil {

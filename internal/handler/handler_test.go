@@ -15,6 +15,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/mgfan1/go-metrics/internal/hash"
+	"github.com/mgfan1/go-metrics/internal/realip"
 	"github.com/mgfan1/go-metrics/internal/storage"
 	"github.com/mgfan1/go-metrics/internal/storage/mocks"
 )
@@ -22,7 +23,7 @@ import (
 func newTestServer(t *testing.T) *httptest.Server {
 	t.Helper()
 	h := New(storage.NewMemStorage(), nil, nil, zap.NewNop())
-	return httptest.NewServer(h.Router(zap.NewNop(), "", nil, netip.Prefix{}))
+	return httptest.NewServer(h.Router(zap.NewNop(), "", nil, realip.Trust{}))
 }
 
 func do(t *testing.T, ts *httptest.Server, method, path string) (int, string) {
@@ -124,7 +125,7 @@ func TestStorageErrorGivesServerError(t *testing.T) {
 			store := mocks.NewRepository(t)
 			c.expect(store)
 
-			ts := httptest.NewServer(New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil, netip.Prefix{}))
+			ts := httptest.NewServer(New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil, realip.Trust{}))
 			defer ts.Close()
 
 			code, _ := do(t, ts, c.method, c.path)
@@ -135,9 +136,9 @@ func TestStorageErrorGivesServerError(t *testing.T) {
 
 func TestBatchStorageErrorGivesServerError(t *testing.T) {
 	store := mocks.NewRepository(t)
-	store.On("UpdateBatch", mock.Anything, mock.Anything).Return(errors.New("база упала"))
+	store.On("UpdateBatch", mock.Anything, mock.Anything, mock.Anything).Return(false, errors.New("база упала"))
 
-	ts := httptest.NewServer(New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil, netip.Prefix{}))
+	ts := httptest.NewServer(New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil, realip.Trust{}))
 	defer ts.Close()
 
 	resp, _ := postJSON(t, ts, "/updates/", `[{"id":"Alloc","type":"gauge","value":1.5}]`)
@@ -162,7 +163,8 @@ func TestTrustedSubnetGuardsOnlyUpdates(t *testing.T) {
 	store := storage.NewMemStorage()
 	require.NoError(t, store.UpdateGauge(t.Context(), "Alloc", 1.5))
 
-	ts := httptest.NewServer(New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil, netip.MustParsePrefix("10.0.0.0/8")))
+	trust := realip.Trust{Subnet: netip.MustParsePrefix("10.0.0.0/8"), Proxy: netip.MustParsePrefix("127.0.0.0/8")}
+	ts := httptest.NewServer(New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil, trust))
 	defer ts.Close()
 
 	cases := []struct {
@@ -199,16 +201,49 @@ func TestTrustedSubnetGuardsOnlyUpdates(t *testing.T) {
 	}
 }
 
+func TestTrustedSubnetIgnoresHeaderWithoutProxy(t *testing.T) {
+	cases := []struct {
+		name   string
+		subnet string
+		ip     string
+		want   int
+	}{
+		{"чужой адрес в заголовке не пропускает", "10.0.0.0/8", "10.1.2.3", http.StatusForbidden},
+		{"адрес соединения из подсети пропускает без заголовка", "127.0.0.0/8", "", http.StatusOK},
+		{"адрес соединения из подсети пропускает с любым заголовком", "127.0.0.0/8", "192.168.1.10", http.StatusOK},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			trust := realip.Trust{Subnet: netip.MustParsePrefix(c.subnet)}
+			ts := httptest.NewServer(New(storage.NewMemStorage(), nil, nil, zap.NewNop()).Router(zap.NewNop(), "", nil, trust))
+			defer ts.Close()
+
+			req, err := http.NewRequest(http.MethodPost, ts.URL+"/update/gauge/Alloc/2", nil)
+			require.NoError(t, err)
+			if c.ip != "" {
+				req.Header.Set(realip.Header, c.ip)
+			}
+
+			resp, err := ts.Client().Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+
+			assert.Equal(t, c.want, resp.StatusCode)
+		})
+	}
+}
+
 func TestTrustedSubnetCheckedBeforeSignature(t *testing.T) {
 	store := storage.NewMemStorage()
-	ts := httptest.NewServer(New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "ключ", nil, netip.MustParsePrefix("10.0.0.0/8")))
+	trust := realip.Trust{Subnet: netip.MustParsePrefix("10.0.0.0/8")}
+	ts := httptest.NewServer(New(store, nil, nil, zap.NewNop()).Router(zap.NewNop(), "ключ", nil, trust))
 	defer ts.Close()
 
 	body := `[{"id":"Alloc","type":"gauge","value":1}]`
 	req, err := http.NewRequest(http.MethodPost, ts.URL+"/updates/", strings.NewReader(body))
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Real-IP", "192.168.1.10")
 	req.Header.Set(hash.Header, hash.Sign([]byte(body), "чужой ключ"))
 
 	resp, err := ts.Client().Do(req)

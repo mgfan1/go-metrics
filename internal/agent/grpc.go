@@ -3,6 +3,8 @@ package agent
 import (
 	"context"
 	"fmt"
+	"net"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -10,27 +12,53 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
+	"github.com/mgfan1/go-metrics/internal/idempotency"
 	models "github.com/mgfan1/go-metrics/internal/model"
 	pb "github.com/mgfan1/go-metrics/internal/proto"
 	"github.com/mgfan1/go-metrics/internal/realip"
 )
 
 type grpcTransport struct {
-	conn   *grpc.ClientConn
-	client pb.MetricsClient
-	realIP string
+	conn    *grpc.ClientConn
+	client  pb.MetricsClient
+	timeout time.Duration
 }
 
-func newGRPCTransport(addr, realIP string) (*grpcTransport, error) {
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+func newGRPCTransport(addr string) (*grpcTransport, error) {
+	dialer := &realip.Dialer{}
+
+	conn, err := grpc.NewClient(addr,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, address string) (net.Conn, error) {
+			return dialer.DialContext(ctx, "tcp", address)
+		}),
+		grpc.WithPerRPCCredentials(realIPMetadata{dialer: dialer}),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("клиент gRPC для %s: %w", addr, err)
 	}
 
-	return &grpcTransport{conn: conn, client: pb.NewMetricsClient(conn), realIP: realIP}, nil
+	return &grpcTransport{conn: conn, client: pb.NewMetricsClient(conn), timeout: requestTimeout}, nil
 }
 
-func (t *grpcTransport) send(ctx context.Context, batch []models.Metrics) error {
+// метаданные grpc-go запрашивает уже после открытия соединения, поэтому dialer знает его адрес
+type realIPMetadata struct {
+	dialer *realip.Dialer
+}
+
+func (m realIPMetadata) GetRequestMetadata(context.Context, ...string) (map[string]string, error) {
+	ip := m.dialer.Addr()
+	if !ip.IsValid() {
+		return nil, nil
+	}
+	return map[string]string{realip.MetadataKey: ip.String()}, nil
+}
+
+func (realIPMetadata) RequireTransportSecurity() bool {
+	return false
+}
+
+func (t *grpcTransport) send(ctx context.Context, key string, batch []models.Metrics) error {
 	metrics := make([]*pb.Metric, 0, len(batch))
 	for _, m := range batch {
 		metric := pb.Metric_builder{Id: m.ID}
@@ -38,14 +66,10 @@ func (t *grpcTransport) send(ctx context.Context, batch []models.Metrics) error 
 		switch m.MType {
 		case models.Gauge:
 			metric.Type = pb.Metric_GAUGE
-			if m.Value != nil {
-				metric.Value = *m.Value
-			}
+			metric.Value = m.Value
 		case models.Counter:
 			metric.Type = pb.Metric_COUNTER
-			if m.Delta != nil {
-				metric.Delta = *m.Delta
-			}
+			metric.Delta = m.Delta
 		default:
 			return fmt.Errorf("неизвестный тип метрики %q у %s", m.MType, m.ID)
 		}
@@ -53,11 +77,11 @@ func (t *grpcTransport) send(ctx context.Context, batch []models.Metrics) error 
 		metrics = append(metrics, metric.Build())
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	ctx, cancel := context.WithTimeout(ctx, t.timeout)
 	defer cancel()
 
-	if t.realIP != "" {
-		ctx = metadata.AppendToOutgoingContext(ctx, realip.MetadataKey, t.realIP)
+	if key != "" {
+		ctx = metadata.AppendToOutgoingContext(ctx, idempotency.MetadataKey, key)
 	}
 
 	_, err := t.client.UpdateMetrics(ctx, pb.UpdateMetricsRequest_builder{Metrics: metrics}.Build())

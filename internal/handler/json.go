@@ -2,10 +2,12 @@ package handler
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 
 	"go.uber.org/zap"
 
+	"github.com/mgfan1/go-metrics/internal/idempotency"
 	"github.com/mgfan1/go-metrics/internal/middleware"
 	models "github.com/mgfan1/go-metrics/internal/model"
 )
@@ -49,6 +51,12 @@ func (h *MetricsHandler) UpdateJSON(w http.ResponseWriter, r *http.Request) {
 
 // UpdatesJSON обрабатывает POST /updates/ с батчем метрик, при ошибке в любой метрике батч не применяется.
 func (h *MetricsHandler) UpdatesJSON(w http.ResponseWriter, r *http.Request) {
+	key := r.Header.Get(idempotency.Header)
+	if len(key) > idempotency.MaxLen {
+		http.Error(w, fmt.Sprintf("ключ батча длиннее %d символов", idempotency.MaxLen), http.StatusBadRequest)
+		return
+	}
+
 	var metrics []models.Metrics
 	if err := json.NewDecoder(r.Body).Decode(&metrics); err != nil {
 		middleware.BadBody(w, err, "некорректный JSON")
@@ -65,12 +73,17 @@ func (h *MetricsHandler) UpdatesJSON(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if err := h.store.UpdateBatch(r.Context(), metrics); err != nil {
+	applied, err := h.store.UpdateBatch(r.Context(), key, metrics)
+	if err != nil {
 		h.storeFailed(w, err)
 		return
 	}
 
-	h.audit(r, metrics...)
+	if applied {
+		h.audit(r, metrics...)
+	} else {
+		h.log.Info("батч с этим ключом уже применён, повтор пропущен", zap.String("key", key))
+	}
 	h.writeJSON(w, metrics)
 }
 

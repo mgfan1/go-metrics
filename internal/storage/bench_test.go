@@ -27,7 +27,7 @@ func BenchmarkMemStorageUpdateBatch(b *testing.B) {
 	ctx := b.Context()
 
 	for b.Loop() {
-		if err := s.UpdateBatch(ctx, batch); err != nil {
+		if _, err := s.UpdateBatch(ctx, "", batch); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -36,7 +36,8 @@ func BenchmarkMemStorageUpdateBatch(b *testing.B) {
 func BenchmarkMemStorageSnapshot(b *testing.B) {
 	s := NewMemStorage()
 	ctx := b.Context()
-	require.NoError(b, s.UpdateBatch(ctx, benchBatch()))
+	_, err := s.UpdateBatch(ctx, "", benchBatch())
+	require.NoError(b, err)
 
 	for b.Loop() {
 		if _, _, err := s.Snapshot(ctx); err != nil {
@@ -48,7 +49,8 @@ func BenchmarkMemStorageSnapshot(b *testing.B) {
 func BenchmarkFileStoreSave(b *testing.B) {
 	s := NewMemStorage()
 	ctx := b.Context()
-	require.NoError(b, s.UpdateBatch(ctx, benchBatch()))
+	_, err := s.UpdateBatch(ctx, "", benchBatch())
+	require.NoError(b, err)
 
 	f, err := NewFileStore(s, filepath.Join(b.TempDir(), "metrics.json"), false, zap.NewNop())
 	require.NoError(b, err)
