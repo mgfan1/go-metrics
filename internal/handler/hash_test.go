@@ -11,6 +11,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/mgfan1/go-metrics/internal/hash"
+	"github.com/mgfan1/go-metrics/internal/realip"
 	"github.com/mgfan1/go-metrics/internal/storage"
 )
 
@@ -19,7 +20,7 @@ const key = "ключ"
 func newSignedServer(t *testing.T) *httptest.Server {
 	t.Helper()
 	h := New(storage.NewMemStorage(), nil, nil, zap.NewNop())
-	return httptest.NewServer(h.Router(zap.NewNop(), key, nil))
+	return httptest.NewServer(h.Router(zap.NewNop(), key, nil, realip.Trust{}))
 }
 
 func TestHashRejectsGzipBatchWithBadSignature(t *testing.T) {

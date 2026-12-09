@@ -127,22 +127,32 @@ func (_m *Repository) Snapshot(ctx context.Context) (map[string]float64, map[str
 	return r0, r1, r2
 }
 
-// UpdateBatch provides a mock function with given fields: ctx, metrics
-func (_m *Repository) UpdateBatch(ctx context.Context, metrics []models.Metrics) error {
-	ret := _m.Called(ctx, metrics)
+// UpdateBatch provides a mock function with given fields: ctx, key, metrics
+func (_m *Repository) UpdateBatch(ctx context.Context, key string, metrics []models.Metrics) (bool, error) {
+	ret := _m.Called(ctx, key, metrics)
 
 	if len(ret) == 0 {
 		panic("no return value specified for UpdateBatch")
 	}
 
-	var r0 error
-	if rf, ok := ret.Get(0).(func(context.Context, []models.Metrics) error); ok {
-		r0 = rf(ctx, metrics)
+	var r0 bool
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, string, []models.Metrics) (bool, error)); ok {
+		return rf(ctx, key, metrics)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, string, []models.Metrics) bool); ok {
+		r0 = rf(ctx, key, metrics)
 	} else {
-		r0 = ret.Error(0)
+		r0 = ret.Get(0).(bool)
 	}
 
-	return r0
+	if rf, ok := ret.Get(1).(func(context.Context, string, []models.Metrics) error); ok {
+		r1 = rf(ctx, key, metrics)
+	} else {
+		r1 = ret.Error(1)
+	}
+
+	return r0, r1
 }
 
 // UpdateGauge provides a mock function with given fields: ctx, name, value

@@ -8,7 +8,7 @@ import (
 )
 
 func BenchmarkSnapshotAndSplit(b *testing.B) {
-	a := newAgent("http://localhost:8080", "")
+	a := newAgent(b, "http://localhost:8080", "")
 	a.poll()
 
 	for b.Loop() {
@@ -22,13 +22,13 @@ func BenchmarkSend(b *testing.B) {
 	}))
 	defer srv.Close()
 
-	a := newAgent(srv.URL, "ключ")
+	a := newAgent(b, srv.URL, "ключ")
 	a.poll()
 	batch := a.snapshot().batch
 	ctx := b.Context()
 
 	for b.Loop() {
-		if err := a.send(ctx, batch); err != nil {
+		if err := a.transport.send(ctx, "", batch); err != nil {
 			b.Fatal(err)
 		}
 	}

@@ -17,6 +17,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/mgfan1/go-metrics/internal/audit"
+	"github.com/mgfan1/go-metrics/internal/realip"
 	"github.com/mgfan1/go-metrics/internal/storage"
 	"github.com/mgfan1/go-metrics/internal/storage/mocks"
 )
@@ -65,7 +66,7 @@ func TestAuditAfterStoredMetrics(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				spy := &auditSpy{}
-				router := New(storage.NewMemStorage(), nil, spy, zap.NewNop()).Router(zap.NewNop(), "", nil)
+				router := New(storage.NewMemStorage(), nil, spy, zap.NewNop()).Router(zap.NewNop(), "", nil, realip.Trust{})
 
 				require.Equal(t, http.StatusOK, serve(router, c.path, c.body))
 
@@ -96,7 +97,7 @@ func TestNoAuditWithoutStoredMetrics(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			spy := &auditSpy{}
-			router := New(storage.NewMemStorage(), nil, spy, zap.NewNop()).Router(zap.NewNop(), "", nil)
+			router := New(storage.NewMemStorage(), nil, spy, zap.NewNop()).Router(zap.NewNop(), "", nil, realip.Trust{})
 
 			require.Equal(t, c.want, serve(router, c.path, c.body))
 			assert.Empty(t, spy.got())
@@ -120,7 +121,7 @@ func TestNoAuditWhenStorageFails(t *testing.T) {
 			s.On("AddCounter", mock.Anything, "PollCount", int64(1)).Return(boom)
 		}},
 		{"батч", "/updates/", `[{"id":"Alloc","type":"gauge","value":1}]`, func(s *mocks.Repository) {
-			s.On("UpdateBatch", mock.Anything, mock.Anything).Return(boom)
+			s.On("UpdateBatch", mock.Anything, mock.Anything, mock.Anything).Return(false, boom)
 		}},
 	}
 
@@ -130,7 +131,7 @@ func TestNoAuditWhenStorageFails(t *testing.T) {
 			c.expect(store)
 
 			spy := &auditSpy{}
-			router := New(store, nil, spy, zap.NewNop()).Router(zap.NewNop(), "", nil)
+			router := New(store, nil, spy, zap.NewNop()).Router(zap.NewNop(), "", nil, realip.Trust{})
 
 			require.Equal(t, http.StatusInternalServerError, serve(router, c.path, c.body))
 			assert.Empty(t, spy.got())

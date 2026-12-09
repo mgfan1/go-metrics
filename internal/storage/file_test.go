@@ -1,11 +1,14 @@
 package storage
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -144,6 +147,9 @@ func TestSyncRepositorySavesOnWrite(t *testing.T) {
 	if err := repo.UpdateGauge(ctx, "Alloc", 3.5); err != nil {
 		t.Fatalf("UpdateGauge: %v", err)
 	}
+	if err := repo.AddCounter(ctx, "PollCount", 2); err != nil {
+		t.Fatalf("AddCounter: %v", err)
+	}
 
 	dst := NewMemStorage()
 	newFileStore(t, dst, path, true)
@@ -151,6 +157,46 @@ func TestSyncRepositorySavesOnWrite(t *testing.T) {
 	if v, err := dst.Gauge(ctx, "Alloc"); err != nil || v != 3.5 {
 		t.Errorf("gauge = %v, %v; синхронная запись не сработала", v, err)
 	}
+	if v, err := dst.Counter(ctx, "PollCount"); err != nil || v != 2 {
+		t.Errorf("counter = %v, %v; синхронная запись не сработала", v, err)
+	}
+}
+
+func TestRunPeriodicSavesUntilCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "metrics.json")
+
+		store := NewMemStorage()
+		if err := store.UpdateGauge(t.Context(), "Alloc", 4.5); err != nil {
+			t.Fatal(err)
+		}
+		files := newFileStore(t, store, path, false)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			files.RunPeriodic(ctx, time.Minute)
+			close(done)
+		}()
+
+		synctest.Wait()
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("файл появился раньше первого периода: %v", err)
+		}
+
+		time.Sleep(time.Minute)
+		synctest.Wait()
+
+		cancel()
+		<-done
+
+		dst := NewMemStorage()
+		newFileStore(t, dst, path, true)
+
+		if v, err := dst.Gauge(t.Context(), "Alloc"); err != nil || v != 4.5 {
+			t.Errorf("gauge = %v, %v; за период метрики не сохранены", v, err)
+		}
+	})
 }
 
 func TestSyncRepositorySavesBatch(t *testing.T) {
@@ -159,7 +205,7 @@ func TestSyncRepositorySavesBatch(t *testing.T) {
 
 	repo := newFileStore(t, NewMemStorage(), path, false).SyncRepository()
 	batch := []models.Metrics{counter("PollCount", 5), gauge("Alloc", 1.5), counter("PollCount", 3)}
-	if err := repo.UpdateBatch(ctx, batch); err != nil {
+	if _, err := repo.UpdateBatch(ctx, "", batch); err != nil {
 		t.Fatalf("UpdateBatch: %v", err)
 	}
 

@@ -1,9 +1,16 @@
 package config
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"time"
+)
+
+// Протоколы, по которым агент отправляет метрики.
+const (
+	ProtocolHTTP = "http"
+	ProtocolGRPC = "grpc"
 )
 
 // Agent хранит настройки агента.
@@ -14,9 +21,11 @@ type Agent struct {
 	Key            string        // ключ подписи отправляемых данных
 	RateLimit      int           // предел одновременных запросов к серверу
 	CryptoKey      string        // файл с публичным ключом RSA сервера для шифрования
+	Protocol       string        // протокол отправки: ProtocolHTTP или ProtocolGRPC
+	GRPCAddr       string        // адрес gRPC-сервера метрик
 }
 
-// ParseAgent читает настройки агента в том же порядке, что ParseServer, и проверяет, что периоды больше нуля.
+// ParseAgent читает настройки агента в том же порядке, что ParseServer, и проверяет периоды, протокол и адрес gRPC.
 func ParseAgent() (Agent, error) {
 	cfg := Agent{ReportInterval: 10 * time.Second, PollInterval: 2 * time.Second}
 	var configPath string
@@ -27,6 +36,8 @@ func ParseAgent() (Agent, error) {
 	flag.StringVar(&cfg.Key, "k", "", "ключ подписи передаваемых данных")
 	flag.IntVar(&cfg.RateLimit, "l", 1, "число одновременных запросов к серверу")
 	flag.StringVar(&cfg.CryptoKey, "crypto-key", "", "файл с публичным ключом RSA сервера, без него метрики не шифруются")
+	flag.StringVar(&cfg.Protocol, "protocol", ProtocolHTTP, "протокол отправки метрик: http или grpc")
+	flag.StringVar(&cfg.GRPCAddr, "grpc-address", "", "адрес gRPC-сервера метрик, нужен для протокола grpc")
 	flag.StringVar(&configPath, "c", "", "файл конфигурации в формате JSON")
 	flag.StringVar(&configPath, "config", "", "файл конфигурации в формате JSON")
 	flag.Parse()
@@ -43,6 +54,8 @@ func ParseAgent() (Agent, error) {
 	envString("ADDRESS", &cfg.Addr)
 	envString("KEY", &cfg.Key)
 	envString("CRYPTO_KEY", &cfg.CryptoKey)
+	envString("PROTOCOL", &cfg.Protocol)
+	envString("GRPC_ADDRESS", &cfg.GRPCAddr)
 
 	for _, err := range []error{
 		envSeconds("REPORT_INTERVAL", &cfg.ReportInterval),
@@ -65,6 +78,16 @@ func ParseAgent() (Agent, error) {
 		return cfg, fmt.Errorf("период опроса должен быть больше нуля, получено %s", cfg.PollInterval)
 	}
 
+	switch cfg.Protocol {
+	case ProtocolHTTP:
+	case ProtocolGRPC:
+		if cfg.GRPCAddr == "" {
+			return cfg, errors.New("для протокола grpc нужен адрес gRPC-сервера")
+		}
+	default:
+		return cfg, fmt.Errorf("неизвестный протокол %q, ожидается http или grpc", cfg.Protocol)
+	}
+
 	return cfg, nil
 }
 
@@ -75,6 +98,8 @@ type agentFile struct {
 	Key            *string   `json:"key"`
 	RateLimit      *int      `json:"rate_limit"`
 	CryptoKey      *string   `json:"crypto_key"`
+	Protocol       *string   `json:"protocol"`
+	GRPCAddress    *string   `json:"grpc_address"`
 }
 
 func (f agentFile) applyTo(cfg *Agent, set map[string]bool) {
@@ -84,4 +109,6 @@ func (f agentFile) applyTo(cfg *Agent, set map[string]bool) {
 	fromFile(set, "k", f.Key, &cfg.Key)
 	fromFile(set, "l", f.RateLimit, &cfg.RateLimit)
 	fromFile(set, "crypto-key", f.CryptoKey, &cfg.CryptoKey)
+	fromFile(set, "protocol", f.Protocol, &cfg.Protocol)
+	fromFile(set, "grpc-address", f.GRPCAddress, &cfg.GRPCAddr)
 }

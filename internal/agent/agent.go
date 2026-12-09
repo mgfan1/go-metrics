@@ -2,16 +2,10 @@
 package agent
 
 import (
-	"bytes"
 	"context"
 	"crypto/rsa"
-	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"math/rand"
-	"net"
-	"net/http"
 	"runtime"
 	"strconv"
 	"sync"
@@ -22,10 +16,8 @@ import (
 	"github.com/shirou/gopsutil/v4/mem"
 	"go.uber.org/zap"
 
-	"github.com/mgfan1/go-metrics/internal/compress"
 	"github.com/mgfan1/go-metrics/internal/config"
-	"github.com/mgfan1/go-metrics/internal/crypt"
-	"github.com/mgfan1/go-metrics/internal/hash"
+	"github.com/mgfan1/go-metrics/internal/idempotency"
 	models "github.com/mgfan1/go-metrics/internal/model"
 	"github.com/mgfan1/go-metrics/internal/retry"
 )
@@ -33,52 +25,76 @@ import (
 const (
 	minPartSize     = 10
 	shutdownTimeout = 5 * time.Second
+	requestTimeout  = 5 * time.Second
 )
 
 type reportJob struct {
+	key   string
 	batch []models.Metrics
+}
+
+type transport interface {
+	send(ctx context.Context, key string, batch []models.Metrics) error
+	retriable(err error) bool
+	close()
+}
+
+type pendingPollCount struct {
+	mu    sync.Mutex
+	key   string
 	delta int64
 }
 
 // Agent опрашивает метрики и отправляет их на сервер батчами через пул воркеров.
 type Agent struct {
-	baseURL         string
 	pollInterval    time.Duration
 	reportInterval  time.Duration
 	shutdownTimeout time.Duration
-	signKey         string
-	pubKey          *rsa.PublicKey
 	rateLimit       int
-	client          *http.Client
+	transport       transport
 	mu              sync.RWMutex
 	gauges          map[string]float64
 	pollCount       atomic.Int64
+	pending         pendingPollCount
 	log             *zap.Logger
 	retrier         *retry.Retrier
 }
 
-// New создаёт агента по конфигурации cfg, с ключом pub тела запросов шифруются, nil отправляет их открытыми.
-func New(cfg config.Agent, pub *rsa.PublicKey, log *zap.Logger) *Agent {
+// New создаёт агента по конфигурации cfg, с ключом pub тела HTTP-запросов шифруются, nil отправляет их открытыми.
+func New(cfg config.Agent, pub *rsa.PublicKey, log *zap.Logger) (*Agent, error) {
 	rateLimit := max(cfg.RateLimit, 1)
 
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.MaxIdleConns = rateLimit
-	transport.MaxIdleConnsPerHost = rateLimit
-	transport.MaxConnsPerHost = rateLimit
+	var tr transport
+	switch cfg.Protocol {
+	case config.ProtocolGRPC:
+		if cfg.Key != "" || cfg.CryptoKey != "" {
+			log.Warn("по gRPC метрики уходят без подписи и шифрования, ключи используются только для HTTP")
+		}
+
+		grpcTr, err := newGRPCTransport(cfg.GRPCAddr)
+		if err != nil {
+			return nil, err
+		}
+		tr = grpcTr
+	case config.ProtocolHTTP, "":
+		if pub != nil {
+			log.Info("метрики шифруются публичным ключом", zap.String("file", cfg.CryptoKey))
+		}
+		tr = newHTTPTransport(cfg.Addr, cfg.Key, pub, rateLimit)
+	default:
+		return nil, fmt.Errorf("неизвестный протокол %q, ожидается http или grpc", cfg.Protocol)
+	}
 
 	return &Agent{
-		baseURL:         "http://" + cfg.Addr,
 		pollInterval:    cfg.PollInterval,
 		reportInterval:  cfg.ReportInterval,
 		shutdownTimeout: shutdownTimeout,
-		signKey:         cfg.Key,
-		pubKey:          pub,
 		rateLimit:       rateLimit,
-		client:          &http.Client{Timeout: 5 * time.Second, Transport: transport},
+		transport:       tr,
 		gauges:          make(map[string]float64),
 		log:             log,
 		retrier:         retry.New(log),
-	}
+	}, nil
 }
 
 // Run собирает и отправляет метрики, пока не отменён ctx, затем за 5 сек досылает очередь, дожидается ответов на неё и отправляет последний снимок.
@@ -106,19 +122,23 @@ func (a *Agent) Run(ctx context.Context) {
 	defer timer.Stop()
 
 	// Последний снимок уходит только после ответов на прежние батчи, иначе старый батч, который сервер обработал позже,
-	// перезаписал бы свежие gauge. PollCount отклонённых батчей к этому моменту уже вернулся в счётчик и попадёт в снимок.
+	// перезаписал бы свежие gauge.
 	close(jobs)
 	pool.Wait()
 
-	// split делит снимок не больше чем на rateLimit частей с разными метриками, их можно слать параллельно
-	final := make(chan reportJob, a.rateLimit)
-	for _, j := range split(a.snapshot(), a.rateLimit) {
+	last := a.lastJobs()
+	final := make(chan reportJob, len(last))
+	for _, j := range last {
 		final <- j
 	}
 	close(final)
 	a.runWorkers(sendCtx, final)
 
-	a.client.CloseIdleConnections()
+	if key, delta := a.unconfirmed(); key != "" {
+		a.log.Warn("сервер не подтвердил PollCount, он мог не дойти", zap.Int64("delta", delta))
+	}
+
+	a.transport.close()
 }
 
 func (a *Agent) pollLoop(ctx context.Context, collect func()) {
@@ -148,7 +168,6 @@ func (a *Agent) reportLoop(ctx context.Context, jobs chan<- reportJob) {
 				select {
 				case jobs <- j:
 				case <-ctx.Done():
-					a.pollCount.Add(j.delta)
 					return
 				}
 			}
@@ -240,17 +259,59 @@ func (a *Agent) pollSystem() {
 }
 
 func (a *Agent) snapshot() reportJob {
-	delta := a.pollCount.Swap(0)
+	key, delta := a.takePollCount()
 
 	a.mu.RLock()
 	batch := make([]models.Metrics, 0, len(a.gauges)+1)
-	batch = append(batch, models.Metrics{ID: "PollCount", MType: models.Counter, Delta: &delta})
+	batch = append(batch, pollCountMetric(delta))
 	for name, value := range a.gauges {
 		batch = append(batch, models.Metrics{ID: name, MType: models.Gauge, Value: &value})
 	}
 	a.mu.RUnlock()
 
-	return reportJob{batch: batch, delta: delta}
+	return reportJob{key: key, batch: batch}
+}
+
+func (a *Agent) lastJobs() []reportJob {
+	jobs := split(a.snapshot(), a.rateLimit)
+
+	// снимок мог повторить неподтверждённый PollCount, тогда накопленное после него уходит отдельным батчем
+	if rest := a.pollCount.Swap(0); rest != 0 {
+		jobs = append(jobs, reportJob{key: idempotency.NewKey(), batch: []models.Metrics{pollCountMetric(rest)}})
+	}
+
+	return jobs
+}
+
+func (a *Agent) takePollCount() (string, int64) {
+	a.pending.mu.Lock()
+	defer a.pending.mu.Unlock()
+
+	if a.pending.key == "" {
+		a.pending.key, a.pending.delta = idempotency.NewKey(), a.pollCount.Swap(0)
+	}
+
+	return a.pending.key, a.pending.delta
+}
+
+func (a *Agent) confirm(key string) {
+	a.pending.mu.Lock()
+	defer a.pending.mu.Unlock()
+
+	if key != "" && key == a.pending.key {
+		a.pending.key, a.pending.delta = "", 0
+	}
+}
+
+func (a *Agent) unconfirmed() (string, int64) {
+	a.pending.mu.Lock()
+	defer a.pending.mu.Unlock()
+
+	return a.pending.key, a.pending.delta
+}
+
+func pollCountMetric(delta int64) models.Metrics {
+	return models.Metrics{ID: "PollCount", MType: models.Counter, Delta: &delta}
 }
 
 func split(j reportJob, parts int) []reportJob {
@@ -267,70 +328,18 @@ func split(j reportJob, parts int) []reportJob {
 	for start := 0; start < len(j.batch); start += size {
 		jobs = append(jobs, reportJob{batch: j.batch[start:min(start+size, len(j.batch))]})
 	}
-	jobs[0].delta = j.delta
+	// PollCount первый в снимке, поэтому ключ нужен только первой части
+	jobs[0].key = j.key
 
 	return jobs
 }
 
 func (a *Agent) deliver(ctx context.Context, j reportJob, log *zap.Logger) {
-	err := a.retrier.Do(ctx, retriableSend, func() error { return a.send(ctx, j.batch) })
-	if err == nil {
+	err := a.retrier.Do(ctx, a.transport.retriable, func() error { return a.transport.send(ctx, j.key, j.batch) })
+	if err != nil {
+		log.Warn("не отправил метрики", zap.Int("count", len(j.batch)), zap.Error(err))
 		return
 	}
 
-	a.pollCount.Add(j.delta)
-	log.Warn("не отправил метрики", zap.Int("count", len(j.batch)), zap.Error(err))
-}
-
-func retriableSend(err error) bool {
-	var netErr net.Error
-	return errors.As(err, &netErr)
-}
-
-func (a *Agent) send(ctx context.Context, batch []models.Metrics) error {
-	body, err := json.Marshal(batch)
-	if err != nil {
-		return err
-	}
-
-	compressed, err := compress.Gzip(body)
-	if err != nil {
-		return err
-	}
-
-	payload := compressed.Bytes()
-	var sealedKey string
-	if a.pubKey != nil {
-		sealedKey, payload, err = crypt.Encrypt(a.pubKey, payload)
-		if err != nil {
-			return err
-		}
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.baseURL+"/updates/", bytes.NewReader(payload))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Content-Encoding", "gzip")
-	if a.signKey != "" {
-		req.Header.Set(hash.Header, hash.Sign(body, a.signKey))
-	}
-	if sealedKey != "" {
-		req.Header.Set(crypt.Header, sealedKey)
-	}
-
-	resp, err := a.client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	_, _ = io.Copy(io.Discard, resp.Body)
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("сервер ответил %s", resp.Status)
-	}
-
-	return nil
+	a.confirm(j.key)
 }

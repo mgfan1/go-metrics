@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding"
 	"fmt"
 	"math"
 	"os"
@@ -8,7 +9,6 @@ import (
 	"time"
 )
 
-// maxSeconds столько секунд ещё помещается в time.Duration, это около 292 лет.
 const maxSeconds = math.MaxInt64 / int64(time.Second)
 
 type secondsValue struct {
@@ -31,7 +31,6 @@ func (s secondsValue) Set(v string) error {
 	return nil
 }
 
-// parseSeconds разбирает целое число секунд для флагов и переменных окружения. Диапазон проверяется до умножения: число больше maxSeconds при переводе в time.Duration переполнилось бы и превратилось в короткий или отрицательный интервал.
 func parseSeconds(v string) (time.Duration, error) {
 	n, err := strconv.ParseInt(v, 10, 64)
 	if err != nil {
@@ -71,6 +70,19 @@ func envSeconds(name string, dst *time.Duration) error {
 	}
 
 	if err := (secondsValue{dst}).Set(v); err != nil {
+		return fmt.Errorf("%s: %w", name, err)
+	}
+
+	return nil
+}
+
+func envText(name string, dst encoding.TextUnmarshaler) error {
+	v, ok := os.LookupEnv(name)
+	if !ok {
+		return nil
+	}
+
+	if err := dst.UnmarshalText([]byte(v)); err != nil {
 		return fmt.Errorf("%s: %w", name, err)
 	}
 

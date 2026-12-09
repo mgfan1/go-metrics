@@ -2,10 +2,12 @@ package handler
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 
 	"go.uber.org/zap"
 
+	"github.com/mgfan1/go-metrics/internal/idempotency"
 	"github.com/mgfan1/go-metrics/internal/middleware"
 	models "github.com/mgfan1/go-metrics/internal/model"
 )
@@ -17,27 +19,19 @@ func (h *MetricsHandler) UpdateJSON(w http.ResponseWriter, r *http.Request) {
 		middleware.BadBody(w, err, "некорректный JSON")
 		return
 	}
-	if m.ID == "" {
-		http.Error(w, "не задано имя метрики", http.StatusNotFound)
+	if err := m.Validate(); err != nil {
+		h.invalid(w, err)
 		return
 	}
 
 	switch m.MType {
 	case models.Gauge:
-		if m.Value == nil {
-			http.Error(w, "не задано значение gauge", http.StatusBadRequest)
-			return
-		}
 		if err := h.store.UpdateGauge(r.Context(), m.ID, *m.Value); err != nil {
 			h.storeFailed(w, err)
 			return
 		}
 		m.Delta = nil
 	case models.Counter:
-		if m.Delta == nil {
-			http.Error(w, "не задано значение counter", http.StatusBadRequest)
-			return
-		}
 		if err := h.store.AddCounter(r.Context(), m.ID, *m.Delta); err != nil {
 			h.storeFailed(w, err)
 			return
@@ -49,9 +43,6 @@ func (h *MetricsHandler) UpdateJSON(w http.ResponseWriter, r *http.Request) {
 		}
 		m.Delta = &total
 		m.Value = nil
-	default:
-		http.Error(w, "неизвестный тип метрики", http.StatusBadRequest)
-		return
 	}
 
 	h.audit(r, m)
@@ -60,6 +51,12 @@ func (h *MetricsHandler) UpdateJSON(w http.ResponseWriter, r *http.Request) {
 
 // UpdatesJSON обрабатывает POST /updates/ с батчем метрик, при ошибке в любой метрике батч не применяется.
 func (h *MetricsHandler) UpdatesJSON(w http.ResponseWriter, r *http.Request) {
+	key := r.Header.Get(idempotency.Header)
+	if len(key) > idempotency.MaxLen {
+		http.Error(w, fmt.Sprintf("ключ батча длиннее %d символов", idempotency.MaxLen), http.StatusBadRequest)
+		return
+	}
+
 	var metrics []models.Metrics
 	if err := json.NewDecoder(r.Body).Decode(&metrics); err != nil {
 		middleware.BadBody(w, err, "некорректный JSON")
@@ -70,34 +67,23 @@ func (h *MetricsHandler) UpdatesJSON(w http.ResponseWriter, r *http.Request) {
 	}
 
 	for _, m := range metrics {
-		if m.ID == "" {
-			http.Error(w, "не задано имя метрики", http.StatusNotFound)
-			return
-		}
-
-		switch m.MType {
-		case models.Gauge:
-			if m.Value == nil {
-				http.Error(w, "не задано значение gauge", http.StatusBadRequest)
-				return
-			}
-		case models.Counter:
-			if m.Delta == nil {
-				http.Error(w, "не задано значение counter", http.StatusBadRequest)
-				return
-			}
-		default:
-			http.Error(w, "неизвестный тип метрики", http.StatusBadRequest)
+		if err := m.Validate(); err != nil {
+			h.invalid(w, err)
 			return
 		}
 	}
 
-	if err := h.store.UpdateBatch(r.Context(), metrics); err != nil {
+	applied, err := h.store.UpdateBatch(r.Context(), key, metrics)
+	if err != nil {
 		h.storeFailed(w, err)
 		return
 	}
 
-	h.audit(r, metrics...)
+	if applied {
+		h.audit(r, metrics...)
+	} else {
+		h.log.Info("батч с этим ключом уже применён, повтор пропущен", zap.String("key", key))
+	}
 	h.writeJSON(w, metrics)
 }
 

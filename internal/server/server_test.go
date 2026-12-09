@@ -114,3 +114,98 @@ func TestRunFailsOnBusyAddress(t *testing.T) {
 
 	assert.Error(t, srv.Run(t.Context()))
 }
+
+func startStuck(t *testing.T, handler http.HandlerFunc, started <-chan struct{}, timeout time.Duration) <-chan error {
+	t.Helper()
+
+	addr := freeAddr(t)
+	srv := New(addr, handler, zap.NewNop())
+	srv.shutdownTimeout = timeout
+
+	ctx, cancel := context.WithCancel(t.Context())
+	stopped := make(chan error, 1)
+	go func() { stopped <- srv.Run(ctx) }()
+
+	go func() {
+		for range 100 {
+			resp, err := http.Get("http://" + addr + "/")
+			if err == nil {
+				_ = resp.Body.Close()
+				return
+			}
+			select {
+			case <-started:
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
+		}
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("запрос не дошёл до обработчика")
+	}
+	cancel()
+
+	return stopped
+}
+
+func TestRunCancelsRequestsAfterTimeout(t *testing.T) {
+	started, canceled, exited := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var once sync.Once
+
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		defer close(exited)
+		once.Do(func() { close(started) })
+		<-r.Context().Done()
+		close(canceled)
+	}
+
+	stopped := startStuck(t, handler, started, 100*time.Millisecond)
+
+	select {
+	case err := <-stopped:
+		require.NoError(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("сервер не остановился после срока")
+	}
+
+	select {
+	case <-canceled:
+	default:
+		t.Fatal("Run вернулся, а контекст запроса так и не отменён")
+	}
+	select {
+	case <-exited:
+	default:
+		t.Fatal("Run вернулся раньше, чем вышел обработчик")
+	}
+}
+
+func TestRunWaitsForHandlerIgnoringCancel(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		once.Do(func() { close(started) })
+		<-release
+	}
+
+	stopped := startStuck(t, handler, started, 50*time.Millisecond)
+
+	select {
+	case <-stopped:
+		t.Fatal("Run вернулся, пока обработчик ещё работает")
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	close(release)
+
+	select {
+	case err := <-stopped:
+		assert.NoError(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("сервер не остановился после выхода обработчика")
+	}
+}

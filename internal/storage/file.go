@@ -161,12 +161,13 @@ func (s *syncRepository) AddCounter(ctx context.Context, name string, delta int6
 	return nil
 }
 
-func (s *syncRepository) UpdateBatch(ctx context.Context, metrics []models.Metrics) error {
-	if err := s.Repository.UpdateBatch(ctx, metrics); err != nil {
-		return err
+func (s *syncRepository) UpdateBatch(ctx context.Context, key string, metrics []models.Metrics) (bool, error) {
+	applied, err := s.Repository.UpdateBatch(ctx, key, metrics)
+	if err != nil || !applied {
+		return applied, err
 	}
 	s.save(ctx)
-	return nil
+	return true, nil
 }
 
 func (s *syncRepository) save(ctx context.Context) {

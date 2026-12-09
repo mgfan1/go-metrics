@@ -49,12 +49,16 @@ func run(logger *zap.Logger) error {
 	}
 
 	var pub *rsa.PublicKey
-	if cfg.CryptoKey != "" {
+	if cfg.CryptoKey != "" && cfg.Protocol == config.ProtocolHTTP {
 		pub, err = crypt.LoadPublicKey(cfg.CryptoKey)
 		if err != nil {
 			return err
 		}
-		logger.Info("метрики шифруются публичным ключом", zap.String("file", cfg.CryptoKey))
+	}
+
+	a, err := agent.New(cfg, pub, logger.With(zap.String("component", "agent")))
+	if err != nil {
+		return err
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT)
@@ -62,9 +66,9 @@ func run(logger *zap.Logger) error {
 	// после первого сигнала перехват снимаем, чтобы второй завершил процесс сразу
 	context.AfterFunc(ctx, stop)
 
-	logger.Info("агент запущен")
+	logger.Info("агент запущен", zap.String("protocol", cfg.Protocol))
 
-	agent.New(cfg, pub, logger.With(zap.String("component", "agent"))).Run(ctx)
+	a.Run(ctx)
 
 	logger.Info("агент остановлен")
 	return nil

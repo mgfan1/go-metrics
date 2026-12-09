@@ -62,7 +62,7 @@ func TestUpdateBatchWithDuplicates(t *testing.T) {
 		counter("PollCount", 3),
 		gauge("Alloc", 42.1),
 	}
-	if err := s.UpdateBatch(ctx, batch); err != nil {
+	if _, err := s.UpdateBatch(ctx, "", batch); err != nil {
 		t.Fatalf("UpdateBatch: %v", err)
 	}
 
@@ -78,7 +78,7 @@ func TestUpdateBatchEmpty(t *testing.T) {
 	ctx := t.Context()
 	s := NewMemStorage()
 
-	if err := s.UpdateBatch(ctx, nil); err != nil {
+	if _, err := s.UpdateBatch(ctx, "", nil); err != nil {
 		t.Fatalf("пустой батч не должен быть ошибкой: %v", err)
 	}
 
@@ -97,7 +97,7 @@ func TestUpdateBatchSkipsMetricsWithoutValue(t *testing.T) {
 		{ID: "PollCount", MType: models.Counter},
 		gauge("Sys", 2),
 	}
-	if err := s.UpdateBatch(ctx, batch); err != nil {
+	if _, err := s.UpdateBatch(ctx, "", batch); err != nil {
 		t.Fatalf("UpdateBatch: %v", err)
 	}
 
@@ -119,7 +119,7 @@ func TestUpdateBatchConcurrent(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for j := 0; j < 50; j++ {
-				s.UpdateBatch(ctx, []models.Metrics{counter("PollCount", 1), gauge("Alloc", 1)})
+				s.UpdateBatch(ctx, "", []models.Metrics{counter("PollCount", 1), gauge("Alloc", 1)})
 			}
 		}()
 	}

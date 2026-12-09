@@ -3,6 +3,7 @@ package config
 import (
 	"flag"
 	"io"
+	"net/netip"
 	"os"
 	"testing"
 	"time"
@@ -14,7 +15,7 @@ import (
 func withArgs(t *testing.T, args ...string) {
 	t.Helper()
 
-	for _, name := range []string{"ADDRESS", "REPORT_INTERVAL", "POLL_INTERVAL", "KEY", "RATE_LIMIT", "STORE_INTERVAL", "FILE_STORAGE_PATH", "STORE_FILE", "RESTORE", "DATABASE_DSN", "AUDIT_FILE", "AUDIT_URL", "CRYPTO_KEY", "CONFIG"} {
+	for _, name := range []string{"ADDRESS", "REPORT_INTERVAL", "POLL_INTERVAL", "KEY", "RATE_LIMIT", "STORE_INTERVAL", "FILE_STORAGE_PATH", "STORE_FILE", "RESTORE", "DATABASE_DSN", "AUDIT_FILE", "AUDIT_URL", "CRYPTO_KEY", "TRUSTED_SUBNET", "TRUSTED_PROXY", "GRPC_ADDRESS", "PROTOCOL", "CONFIG"} {
 		t.Setenv(name, "")
 		require.NoError(t, os.Unsetenv(name))
 	}
@@ -93,6 +94,77 @@ func TestServerCryptoKeyEnvBeatsFlag(t *testing.T) {
 	assert.Equal(t, "/env/private.pem", cfg.CryptoKey)
 }
 
+func TestServerTrustedSubnet(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+		env  map[string]string
+		want netip.Prefix
+	}{
+		{"по умолчанию выключена", nil, nil, netip.Prefix{}},
+		{"из флага", []string{"-t", "192.168.0.0/16"}, nil, netip.MustParsePrefix("192.168.0.0/16")},
+		{"переменная окружения важнее флага", []string{"-t", "192.168.0.0/16"}, map[string]string{"TRUSTED_SUBNET": "10.0.0.0/8"}, netip.MustParsePrefix("10.0.0.0/8")},
+		{"пустая переменная окружения выключает", []string{"-t", "192.168.0.0/16"}, map[string]string{"TRUSTED_SUBNET": ""}, netip.Prefix{}},
+		{"IPv6", []string{"-t", "2001:db8::/32"}, nil, netip.MustParsePrefix("2001:db8::/32")},
+		{"биты хоста обнуляются", []string{"-t", "10.1.2.3/8"}, nil, netip.MustParsePrefix("10.0.0.0/8")},
+		{"подсеть IPv4 в записи IPv6", []string{"-t", "::ffff:10.0.0.0/104"}, nil, netip.MustParsePrefix("10.0.0.0/8")},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			withArgs(t, c.args...)
+			for name, value := range c.env {
+				t.Setenv(name, value)
+			}
+
+			cfg, err := ParseServer()
+			require.NoError(t, err)
+			assert.Equal(t, c.want, cfg.TrustedSubnet)
+		})
+	}
+}
+
+func TestServerBadTrustedSubnet(t *testing.T) {
+	withArgs(t)
+	t.Setenv("TRUSTED_SUBNET", "10.0.0.0/33")
+
+	_, err := ParseServer()
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "TRUSTED_SUBNET")
+}
+
+func TestServerTrustedProxy(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+		env  map[string]string
+		want netip.Prefix
+	}{
+		{"по умолчанию прокси нет", nil, nil, netip.Prefix{}},
+		{"из флага", []string{"-trusted-proxy", "192.168.0.0/16"}, nil, netip.MustParsePrefix("192.168.0.0/16")},
+		{"переменная окружения важнее флага", []string{"-trusted-proxy", "192.168.0.0/16"}, map[string]string{"TRUSTED_PROXY": "10.0.0.1/32"}, netip.MustParsePrefix("10.0.0.1/32")},
+		{"подсеть IPv4 в записи IPv6", []string{"-trusted-proxy", "::ffff:10.0.0.0/104"}, nil, netip.MustParsePrefix("10.0.0.0/8")},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			withArgs(t, c.args...)
+			for name, value := range c.env {
+				t.Setenv(name, value)
+			}
+
+			cfg, err := ParseServer()
+			require.NoError(t, err)
+			assert.Equal(t, c.want, cfg.TrustedProxy)
+		})
+	}
+
+	withArgs(t)
+	t.Setenv("TRUSTED_PROXY", "прокси")
+	_, err := ParseServer()
+	assert.ErrorContains(t, err, "TRUSTED_PROXY")
+}
+
 func TestServerBadStoreInterval(t *testing.T) {
 	withArgs(t)
 	t.Setenv("STORE_INTERVAL", "не число")
@@ -132,7 +204,6 @@ func TestParseSeconds(t *testing.T) {
 }
 
 func TestSecondsOutOfRangeRejectedByFlagAndEnv(t *testing.T) {
-	// на секунду больше, чем вмещает time.Duration: без проверки умножение дало бы отрицательный интервал
 	const tooLong = "9223372037"
 
 	t.Run("флаг", func(t *testing.T) {
@@ -248,4 +319,60 @@ func TestAgentRejectsNonPositiveIntervals(t *testing.T) {
 
 	_, err := ParseAgent()
 	require.Error(t, err)
+}
+
+func TestAgentProtocol(t *testing.T) {
+	cases := []struct {
+		name     string
+		args     []string
+		env      map[string]string
+		protocol string
+		grpcAddr string
+	}{
+		{"по умолчанию HTTP", nil, nil, ProtocolHTTP, ""},
+		{"gRPC из флагов", []string{"-protocol", "grpc", "-grpc-address", "localhost:3200"}, nil, ProtocolGRPC, "localhost:3200"},
+		{"переменные окружения важнее флагов", []string{"-protocol", "http", "-grpc-address", "flag:3200"}, map[string]string{"PROTOCOL": "grpc", "GRPC_ADDRESS": "env:3200"}, ProtocolGRPC, "env:3200"},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			withArgs(t, c.args...)
+			for name, value := range c.env {
+				t.Setenv(name, value)
+			}
+
+			cfg, err := ParseAgent()
+			require.NoError(t, err)
+			assert.Equal(t, c.protocol, cfg.Protocol)
+			assert.Equal(t, c.grpcAddr, cfg.GRPCAddr)
+		})
+	}
+}
+
+func TestAgentBadProtocol(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{"неизвестный протокол", []string{"-protocol", "udp"}},
+		{"gRPC без адреса", []string{"-protocol", "grpc"}},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			withArgs(t, c.args...)
+
+			_, err := ParseAgent()
+			assert.Error(t, err)
+		})
+	}
+}
+
+func TestServerGRPCAddress(t *testing.T) {
+	withArgs(t, "-grpc-address", ":3200")
+	t.Setenv("GRPC_ADDRESS", "localhost:3300")
+
+	cfg, err := ParseServer()
+	require.NoError(t, err)
+	assert.Equal(t, "localhost:3300", cfg.GRPCAddr)
 }

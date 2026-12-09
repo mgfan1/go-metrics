@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"time"
 
 	models "github.com/mgfan1/go-metrics/internal/model"
 )
@@ -17,8 +18,8 @@ type Repository interface {
 	UpdateGauge(ctx context.Context, name string, value float64) error
 	// AddCounter прибавляет delta к counter.
 	AddCounter(ctx context.Context, name string, delta int64) error
-	// UpdateBatch применяет батч метрик целиком.
-	UpdateBatch(ctx context.Context, metrics []models.Metrics) error
+	// UpdateBatch применяет батч метрик целиком, батч с уже применённым key пропускает.
+	UpdateBatch(ctx context.Context, key string, metrics []models.Metrics) (applied bool, err error)
 	// Gauge возвращает значение gauge или ErrNotFound.
 	Gauge(ctx context.Context, name string) (float64, error)
 	// Counter возвращает значение counter или ErrNotFound.
@@ -32,6 +33,7 @@ type MemStorage struct {
 	mu       sync.RWMutex
 	gauges   map[string]float64
 	counters map[string]int64
+	keys     batchKeys
 }
 
 // NewMemStorage создаёт пустое хранилище.
@@ -59,9 +61,13 @@ func (s *MemStorage) AddCounter(_ context.Context, name string, delta int64) err
 }
 
 // UpdateBatch применяет батч метрик целиком.
-func (s *MemStorage) UpdateBatch(_ context.Context, metrics []models.Metrics) error {
+func (s *MemStorage) UpdateBatch(_ context.Context, key string, metrics []models.Metrics) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if !s.keys.add(key, time.Now()) {
+		return false, nil
+	}
 
 	for _, m := range metrics {
 		switch m.MType {
@@ -76,7 +82,7 @@ func (s *MemStorage) UpdateBatch(_ context.Context, metrics []models.Metrics) er
 		}
 	}
 
-	return nil
+	return true, nil
 }
 
 // Gauge возвращает значение gauge или ErrNotFound.
